@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import errno
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
 import json
 import os
 import re
@@ -19,6 +22,23 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .ansi import short_session_key
+from .win_compat import (
+    IS_WINDOWS,
+    IS_WSL,
+    connect_daemon_socket,
+    find_windows_terminal_wt,
+    is_pid_alive,
+    is_valid_external_tty,
+    resolve_daemon_tcp_addr,
+    terminate_process_tree,
+)
+
+
+def _popen_detached_kwargs() -> dict[str, Any]:
+    if IS_WINDOWS:
+        # DETACHED_PROCESS (0x08) | CREATE_NEW_PROCESS_GROUP (0x200)
+        return {"creationflags": 0x00000008 | 0x00000200}
+    return {"start_new_session": True}
 
 def _resolve_default_workspace() -> str:
     env_ws = os.environ.get("AGS_WORKSPACE", "").strip()
@@ -127,7 +147,7 @@ class BackgroundPromptManager:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                start_new_session=True,
+                **_popen_detached_kwargs(),
             )
         except OSError as exc:
             return False, str(exc)
@@ -176,7 +196,7 @@ class BackgroundPromptManager:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                start_new_session=True,
+                **_popen_detached_kwargs(),
             )
         except OSError as exc:
             return False, str(exc)
@@ -214,25 +234,48 @@ class BackgroundPromptManager:
         if job is None:
             return False
         if job.proc.poll() is None:
-            try:
-                os.killpg(job.proc.pid, signal.SIGTERM)
-            except OSError:
-                job.proc.terminate()
+            terminate_process_tree(job.proc.pid)
         return True
 
 
 def find_agy() -> str:
-    if os.path.isfile(AGY_DEFAULT_BIN) and os.access(AGY_DEFAULT_BIN, os.X_OK):
-        return AGY_DEFAULT_BIN
     found = shutil.which("agy")
-    return found or AGY_DEFAULT_BIN
+    if found:
+        return found
+    if IS_WINDOWS:
+        appdata = os.environ.get("APPDATA", "")
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        for cand in (
+            os.path.join(appdata, "npm", "agy.cmd") if appdata else "",
+            os.path.join(local_app, "Programs", "Antigravity", "bin", "agy.cmd") if local_app else "",
+            str(Path.home() / ".local" / "bin" / "agy.exe"),
+            str(Path.home() / ".local" / "bin" / "agy.cmd"),
+        ):
+            if cand and os.path.isfile(cand):
+                return cand
+    if os.path.isfile(AGY_DEFAULT_BIN) and (IS_WINDOWS or os.access(AGY_DEFAULT_BIN, os.X_OK)):
+        return AGY_DEFAULT_BIN
+    return AGY_DEFAULT_BIN
 
 
 def find_claude() -> str:
-    if os.path.isfile(CLAUDE_DEFAULT_BIN) and os.access(CLAUDE_DEFAULT_BIN, os.X_OK):
-        return CLAUDE_DEFAULT_BIN
     found = shutil.which("claude")
-    return found or CLAUDE_DEFAULT_BIN
+    if found:
+        return found
+    if IS_WINDOWS:
+        appdata = os.environ.get("APPDATA", "")
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        for cand in (
+            str(Path.home() / ".local" / "bin" / "claude.exe"),
+            str(Path.home() / ".local" / "bin" / "claude.cmd"),
+            os.path.join(appdata, "npm", "claude.cmd") if appdata else "",
+            os.path.join(local_app, "AnthropicClaude", "claude.exe") if local_app else "",
+        ):
+            if cand and os.path.isfile(cand):
+                return cand
+    if os.path.isfile(CLAUDE_DEFAULT_BIN) and (IS_WINDOWS or os.access(CLAUDE_DEFAULT_BIN, os.X_OK)):
+        return CLAUDE_DEFAULT_BIN
+    return CLAUDE_DEFAULT_BIN
 
 
 def find_codex() -> str:
@@ -242,6 +285,11 @@ def find_codex() -> str:
 
 
 def _preferred_login_shell() -> str:
+    if IS_WINDOWS:
+        for cand in (shutil.which("pwsh") or "", shutil.which("powershell.exe") or "", os.environ.get("COMSPEC", "")):
+            if cand and os.path.isfile(cand):
+                return cand
+        return "cmd.exe"
     for cand in ("/bin/zsh", shutil.which("zsh") or "", "/bin/bash", shutil.which("bash") or "", "/bin/sh"):
         if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand
@@ -249,18 +297,61 @@ def _preferred_login_shell() -> str:
 
 
 def copy_to_system_clipboard(text: str) -> bool:
-    """Copy `text` to OS clipboard on macOS (`pbcopy`) or Linux (`wl-copy` / `xclip` / `xsel`)."""
+    """Copy `text` to OS clipboard on macOS (`pbcopy`), Windows/WSL2 (`clip.exe` / PowerShell), or Linux (`wl-copy` / `xclip` / `xsel`)."""
     if not text:
         return False
+    if IS_WINDOWS:
+        if text.isascii() and shutil.which("clip.exe"):
+            try:
+                proc_c = subprocess.run(["clip.exe"], input=text, text=True, timeout=1.5, check=False)
+                if proc_c.returncode == 0:
+                    return True
+            except (OSError, subprocess.SubprocessError):
+                pass
+        ps_bin = shutil.which("powershell.exe") or shutil.which("pwsh")
+        if ps_bin:
+            try:
+                proc_p = subprocess.run(
+                    [
+                        ps_bin,
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())",
+                    ],
+                    input=text.encode("utf-8"),
+                    timeout=2.0,
+                    check=False,
+                )
+                if proc_p.returncode == 0:
+                    return True
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if shutil.which("clip.exe"):
+            try:
+                proc_c2 = subprocess.run(["clip.exe"], input=text, text=True, timeout=1.5, check=False)
+                if proc_c2.returncode == 0:
+                    return True
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return False
+
     cmds: list[list[str]] = []
     if sys.platform == "darwin" and os.path.isfile("/usr/bin/pbcopy"):
         cmds.append(["/usr/bin/pbcopy"])
     else:
         if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
             cmds.append(["wl-copy"])
-        if shutil.which("xclip"):
+        if os.environ.get("DISPLAY"):
+            if shutil.which("xclip"):
+                cmds.append(["xclip", "-selection", "clipboard"])
+            if shutil.which("xsel"):
+                cmds.append(["xsel", "--clipboard", "--input"])
+        if IS_WSL and shutil.which("clip.exe"):
+            cmds.append(["clip.exe"])
+        if shutil.which("xclip") and ["xclip", "-selection", "clipboard"] not in cmds:
             cmds.append(["xclip", "-selection", "clipboard"])
-        if shutil.which("xsel"):
+        if shutil.which("xsel") and ["xsel", "--clipboard", "--input"] not in cmds:
             cmds.append(["xsel", "--clipboard", "--input"])
         if shutil.which("wl-copy") and ["wl-copy"] not in cmds:
             cmds.append(["wl-copy"])
@@ -277,26 +368,66 @@ def copy_to_system_clipboard(text: str) -> bool:
 
 
 def paste_from_system_clipboard() -> str:
-    """Read plain text from OS clipboard on macOS (`pbpaste`) or Linux (`wl-paste` / `xclip` / `xsel`)."""
+    """Read plain text from OS clipboard on macOS (`pbpaste`), Windows/WSL2 (`Get-Clipboard`), or Linux (`wl-paste` / `xclip` / `xsel`)."""
+    if IS_WINDOWS:
+        ps_bin = shutil.which("powershell.exe") or shutil.which("pwsh")
+        if ps_bin:
+            try:
+                proc_w = subprocess.run(
+                    [
+                        ps_bin,
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw",
+                    ],
+                    capture_output=True,
+                    timeout=1.8,
+                    check=False,
+                )
+                if proc_w.returncode == 0 and proc_w.stdout:
+                    return proc_w.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n").rstrip("\n")
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return ""
+
     cmds: list[list[str]] = []
     if sys.platform == "darwin" and os.path.isfile("/usr/bin/pbpaste"):
         cmds.append(["/usr/bin/pbpaste"])
     else:
         if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
             cmds.append(["wl-paste", "--no-newline"])
-        if shutil.which("xclip"):
+        if os.environ.get("DISPLAY"):
+            if shutil.which("xclip"):
+                cmds.append(["xclip", "-selection", "clipboard", "-o"])
+            if shutil.which("xsel"):
+                cmds.append(["xsel", "--clipboard", "--output"])
+        if IS_WSL and shutil.which("powershell.exe"):
+            cmds.append(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw",
+                ]
+            )
+        if shutil.which("xclip") and ["xclip", "-selection", "clipboard", "-o"] not in cmds:
             cmds.append(["xclip", "-selection", "clipboard", "-o"])
-        if shutil.which("xsel"):
+        if shutil.which("xsel") and ["xsel", "--clipboard", "--output"] not in cmds:
             cmds.append(["xsel", "--clipboard", "--output"])
-        if shutil.which("wl-paste"):
+        if shutil.which("wl-paste") and ["wl-paste", "--no-newline"] not in cmds:
             cmds.append(["wl-paste", "--no-newline"])
         if os.path.isfile("/usr/bin/pbpaste"):
             cmds.append(["/usr/bin/pbpaste"])
     for cmd in cmds:
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1.2, check=False)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1.5, check=False)
             if proc.returncode == 0 and proc.stdout:
-                return proc.stdout
+                out = proc.stdout
+                if cmd[0].endswith("powershell.exe"):
+                    out = out.replace("\r\n", "\n").rstrip("\n")
+                return out
         except (OSError, subprocess.SubprocessError):
             continue
     return ""
@@ -424,8 +555,11 @@ def inspect_git_worktree(workspace: str | None) -> dict[str, Any] | None:
                 main_repo = os.path.dirname(common_git)
         except OSError:
             pass
-    if not main_repo and "/.git/worktrees/" in gitdir:
-        main_repo = gitdir.split("/.git/worktrees/", 1)[0]
+    if not main_repo and "/.git/worktrees/" in gitdir.replace("\\", "/"):
+        norm_gd = gitdir.replace("\\", "/")
+        idx_wt = norm_gd.find("/.git/worktrees/")
+        if idx_wt > 0:
+            main_repo = gitdir[:idx_wt]
 
     dirty_count = 0
     git_bin = shutil.which("git")
@@ -598,6 +732,11 @@ def find_tmux() -> str | None:
 
 
 def preferred_backend() -> str:
+    if IS_WINDOWS or (IS_WSL and os.environ.get("WT_SESSION")):
+        if os.environ.get("WT_SESSION") or find_windows_terminal_wt():
+            return "wt-tab"
+        if IS_WINDOWS:
+            return "win-console"
     term_prog = os.environ.get("TERM_PROGRAM", "")
     if term_prog == "iTerm.app":
         return "iterm-tab"
@@ -625,26 +764,37 @@ def _safe_workspace(workspace: str | None) -> str:
 
 
 def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
+    return is_pid_alive(pid)
 
 
 def is_conversation_flocked(conversation_id: str) -> bool:
-    """Return True if an `agy` process currently holds an OS flock on presence/<cid>.lock."""
+    """Return True if an `agy` process currently holds an OS lock on presence/<cid>.lock."""
     if not conversation_id:
         return False
     lock_file = PRESENCE_DIR / f"{conversation_id}.lock"
     if not lock_file.exists():
         return False
+    if fcntl is None:
+        # Windows lock check via msvcrt non-blocking byte-range lock / exclusive share check
+        try:
+            import msvcrt
+
+            fd_w = os.open(str(lock_file), os.O_RDWR)
+            try:
+                msvcrt.locking(fd_w, msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+                msvcrt.locking(fd_w, msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+                return False
+            except OSError:
+                return True
+            finally:
+                try:
+                    os.close(fd_w)
+                except OSError:
+                    pass
+        except PermissionError:
+            return True
+        except OSError:
+            return False
     fd = -1
     try:
         fd = os.open(str(lock_file), os.O_RDONLY)
@@ -669,10 +819,12 @@ def is_conversation_flocked(conversation_id: str) -> bool:
 def _socket_rpc(sock_path: str, payload: dict, timeout: float = 1.2) -> tuple[bool, str]:
     if not sock_path or not os.path.exists(sock_path):
         return False, "tab socket not found"
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s = connect_daemon_socket(sock_path, timeout=timeout)
+    except OSError as exc:
+        return False, str(exc)
     try:
         s.settimeout(timeout)
-        s.connect(sock_path)
         s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
         resp_raw = s.recv(4096).decode("utf-8", errors="replace").strip()
         if not resp_raw:
@@ -707,6 +859,9 @@ def _scan_ps_table() -> tuple[dict[int, str], dict[int, str]]:
     """Return (pid_to_tty, pid_to_command) for all running user processes in ~5ms."""
     pid_to_tty: dict[int, str] = {}
     pid_to_cmd: dict[int, str] = {}
+    if IS_WINDOWS:
+        # On Windows, `ags_tabs/*.json` & `.claude/sessions/*.json` check Win32 `OpenProcess` directly in <10µs
+        return pid_to_tty, pid_to_cmd
     ps_bin = "/bin/ps" if os.path.isfile("/bin/ps") else (shutil.which("ps") or "ps")
     try:
         proc = subprocess.run(
@@ -764,11 +919,7 @@ def list_live_sessions(force: bool = False) -> dict[str, LiveMuxSession]:
                     if (pid and pid in pid_to_cmd) or (child_pid and child_pid in pid_to_cmd) or _pid_alive(pid) or _pid_alive(child_pid):
                         is_daemon = bool(meta.get("daemon"))
                         raw_tty_m = str(meta.get("tty") or "").strip()
-                        is_detached = bool(meta.get("detached")) and bool(
-                            raw_tty_m
-                            and (raw_tty_m.startswith("/dev/tty") or raw_tty_m.startswith("/dev/pts/"))
-                            and os.path.exists(raw_tty_m)
-                        )
+                        is_detached = bool(meta.get("detached")) and is_valid_external_tty(raw_tty_m)
                         if is_daemon:
                             tty_val = raw_tty_m if is_detached else ""
                             b_kind = "pty"
@@ -817,7 +968,12 @@ def list_live_sessions(force: bool = False) -> dict[str, LiveMuxSession]:
     for item_t in raw_tab_entries:
         sp_r = item_t[2].sock_path
         if sp_r:
-            by_real_sock.setdefault(sp_r, []).append(item_t)
+            grp_key = sp_r
+            if IS_WINDOWS:
+                tcp_a = resolve_daemon_tcp_addr(sp_r)
+                if tcp_a:
+                    grp_key = f"tcp://{tcp_a}"
+            by_real_sock.setdefault(grp_key, []).append(item_t)
 
     superseded_short_ids: set[str] = set()
     for sp_r, group in by_real_sock.items():
@@ -828,8 +984,13 @@ def list_live_sessions(force: bool = False) -> dict[str, LiveMuxSession]:
             for g in group
             if len(g[0]) == 8
             and g[2].full_id.startswith(g[0])
-            and os.path.islink(str(TABS_DIR / f"{g[0]}.sock"))
-            and not os.path.islink(str(TABS_DIR / f"{g[1].get('key', '')}.sock"))
+            and (
+                (IS_WINDOWS and g[0] != str(g[1].get("key", "")))
+                or (
+                    os.path.islink(str(TABS_DIR / f"{g[0]}.sock"))
+                    and not os.path.islink(str(TABS_DIR / f"{g[1].get('key', '')}.sock"))
+                )
+            )
         ]
         distinct_cids = {g[2].full_id for g in group if len(g[2].full_id) >= 32}
         if len(distinct_cids) >= 2 and explicit_targets:
@@ -901,6 +1062,31 @@ def list_live_sessions(force: bool = False) -> dict[str, LiveMuxSession]:
                             elif existing.backend == "pty" and not existing.full_id:
                                 existing.full_id = cid
             lsof_succeeded = bool(fresh_agy_locks)
+        elif IS_WINDOWS:
+            # Check Win32 lock state on `presence/*.lock` for externally-opened `agy` windows
+            try:
+                for l_ent in os.scandir(PRESENCE_DIR):
+                    if not l_ent.name.endswith(".lock"):
+                        continue
+                    cid = l_ent.name[:-5]
+                    short_id = cid[:8]
+                    if len(cid) < 8 or short_id in superseded_short_ids or short_id in live:
+                        continue
+                    if is_conversation_flocked(cid):
+                        lm_agy = LiveMuxSession(
+                            mux_name=f"agy:{short_id}",
+                            short_id=short_id,
+                            backend="agy",
+                            attached=True,
+                            pid=0,
+                            tty="",
+                            full_id=cid,
+                        )
+                        fresh_agy_locks[short_id] = lm_agy
+                        live[short_id] = lm_agy
+                lsof_succeeded = bool(fresh_agy_locks)
+            except OSError:
+                pass
         else:
             lsof_bin = "/usr/sbin/lsof" if os.path.isfile("/usr/sbin/lsof") else (shutil.which("lsof") or "")
             if lsof_bin:
@@ -1078,6 +1264,8 @@ def list_live_sessions(force: bool = False) -> dict[str, LiveMuxSession]:
 
 
 def _current_tty() -> str:
+    if not hasattr(os, "ttyname"):
+        return ""
     for fd in (0, 1, 2):
         try:
             if os.isatty(fd):
@@ -1236,18 +1424,55 @@ def _write_tab_launcher_script(
     extra_dirs: list[str] | None = None,
 ) -> Path:
     TABS_DIR.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(TABS_DIR, 0o700)
-    except OSError:
-        pass
+    if not IS_WINDOWS:
+        try:
+            os.chmod(TABS_DIR, 0o700)
+        except OSError:
+            pass
 
-    script_path = TABS_DIR / f"launch_{short_key}.sh"
-    py_exe = sys.executable or shutil.which("python3") or "/usr/bin/python3"
+    py_exe = sys.executable or shutil.which("python3") or shutil.which("python") or "python"
     bin_path = (
         find_claude()
         if provider == "claude"
         else (find_codex() if provider == "codex" else find_agy())
     )
+
+    if IS_WINDOWS:
+        script_path = TABS_DIR / f"launch_{short_key}.cmd"
+        win_args = [
+            py_exe,
+            "-m",
+            "ags_pkg.tab_host",
+            "--provider",
+            provider,
+            "--agy-bin",
+            bin_path,
+            "--key",
+            short_key,
+            "--title",
+            title or short_key,
+            "--workspace",
+            workspace,
+        ]
+        if cid:
+            win_args.extend(["--cid", cid])
+        for d in (extra_dirs or []):
+            if d and os.path.isdir(d):
+                win_args.extend(["--add-dir", d])
+        if initial_prompt:
+            win_args.extend(["--prompt", initial_prompt])
+        cmd_line = subprocess.list2cmdline(win_args)
+        script_body = (
+            "@echo off\r\n"
+            f'set "PYTHONPATH={AGS_ROOT_DIR};%PYTHONPATH%"\r\n'
+            f'cd /d "{workspace}" 2>nul\r\n'
+            "cls\r\n"
+            f"{cmd_line}\r\n"
+        )
+        script_path.write_text(script_body, encoding="utf-8")
+        return script_path
+
+    script_path = TABS_DIR / f"launch_{short_key}.sh"
     shell_bin = _preferred_login_shell()
 
     cmd_parts = [
@@ -1292,10 +1517,35 @@ def _write_pty_attach_script(
     workspace: str,
     provider: str = "agy",
 ) -> Path:
-    """Write a `.sh` wrapper that attaches a detached Terminal window to a live `pty_daemon` socket."""
+    """Write a `.sh` / `.cmd` wrapper that attaches a detached Terminal window to a live `pty_daemon` socket."""
     TABS_DIR.mkdir(parents=True, exist_ok=True)
+    py_bin = sys.executable or shutil.which("python3") or shutil.which("python") or "python"
+    if IS_WINDOWS:
+        script_path = TABS_DIR / f"attach_{short_key}.cmd"
+        win_args = [
+            py_bin,
+            "-m",
+            "ags_pkg.pty_daemon",
+            "attach",
+            "--sock",
+            sock_path,
+            "--title",
+            title or short_key,
+            "--provider",
+            provider,
+        ]
+        cmd_line = subprocess.list2cmdline(win_args)
+        script_body = (
+            "@echo off\r\n"
+            f'set "PYTHONPATH={AGS_ROOT_DIR};%PYTHONPATH%"\r\n'
+            f'cd /d "{workspace}" 2>nul\r\n'
+            "cls\r\n"
+            f"{cmd_line}\r\n"
+        )
+        script_path.write_text(script_body, encoding="utf-8")
+        return script_path
+
     script_path = TABS_DIR / f"attach_{short_key}.sh"
-    py_bin = sys.executable or shutil.which("python3") or "/usr/bin/python3"
     shell_bin = _preferred_login_shell()
     cmd_parts = [
         shlex.quote(py_bin),
@@ -1564,6 +1814,54 @@ def open_in_terminal_window(
             pass
         return False, err, f"win:{short_key}"
 
+    # Native Windows standalone window (`wt.exe -w new` or `cmd.exe /c start`)
+    if IS_WINDOWS:
+        wt_bin = find_windows_terminal_wt()
+        if wt_bin:
+            try:
+                subprocess.Popen(
+                    [wt_bin, "-w", "new", "--title", f"✻ {clean_title}", "-d", ws, "cmd.exe", "/c", str(script_path)],
+                    cwd=ws,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    **_popen_detached_kwargs(),
+                )
+                return True, "wt-window", f"win:{short_key}"
+            except OSError:
+                pass
+        try:
+            subprocess.Popen(
+                ["cmd.exe", "/c", "start", f"✻ {clean_title}", "/D", ws, "cmd.exe", "/c", str(script_path)],
+                cwd=ws,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                **_popen_detached_kwargs(),
+            )
+            return True, "win-window", f"win:{short_key}"
+        except OSError as exc:
+            return False, str(exc), f"win:{short_key}"
+
+    # WSL2 inside Windows Terminal (`wt.exe -w new wsl.exe ...`)
+    if IS_WSL:
+        wt_bin = find_windows_terminal_wt()
+        if wt_bin:
+            distro = os.environ.get("WSL_DISTRO_NAME", "").strip()
+            d_args = ["-d", distro] if distro else []
+            try:
+                subprocess.Popen(
+                    [wt_bin, "-w", "new", "--title", f"✻ {clean_title}", "wsl.exe", *d_args, "--cd", ws, "--", shell_bin, str(script_path)],
+                    cwd=ws,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    **_popen_detached_kwargs(),
+                )
+                return True, "wt-wsl-window", f"win:{short_key}"
+            except OSError:
+                pass
+
     # Cross-platform Linux standalone terminal window launchers
     if sys.platform != "darwin":
         linux_launchers: list[tuple[str, list[str]]] = [
@@ -1587,7 +1885,7 @@ def open_in_terminal_window(
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
-                        start_new_session=True,
+                        **_popen_detached_kwargs(),
                     )
                     return True, f"{bin_name}-window", f"win:{short_key}"
                 except OSError:
@@ -1607,10 +1905,15 @@ def open_in_terminal_window(
 def run_quick_shell(workspace: str | None, shell_cmd: str, timeout: float = 12.0) -> tuple[int, str]:
     """Execute a local `!cmd` shell command inside the session's workspace for Center Stage."""
     ws = _safe_workspace(workspace)
-    shell_bin = _preferred_login_shell()
+    if IS_WINDOWS:
+        ps_bin = shutil.which("pwsh") or shutil.which("powershell.exe")
+        argv = [ps_bin, "-NoProfile", "-NonInteractive", "-Command", shell_cmd] if ps_bin else ["cmd.exe", "/d", "/s", "/c", shell_cmd]
+    else:
+        shell_bin = _preferred_login_shell()
+        argv = [shell_bin, "-lc", shell_cmd]
     try:
         proc = subprocess.run(
-            [shell_bin, "-lc", shell_cmd],
+            argv,
             cwd=ws,
             capture_output=True,
             text=True,
@@ -1850,6 +2153,54 @@ def open_in_terminal_tab(
             pass
         return False, err, f"tab:{short_key}"
 
+    # Native Windows Terminal tab (`wt.exe -w 0 new-tab`) or standalone console fallback
+    if IS_WINDOWS:
+        wt_bin = find_windows_terminal_wt()
+        if wt_bin:
+            try:
+                subprocess.Popen(
+                    [wt_bin, "-w", "0", "new-tab", "--title", f"✻ {clean_title}", "-d", ws, "cmd.exe", "/c", str(script_path)],
+                    cwd=ws,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    **_popen_detached_kwargs(),
+                )
+                return True, "wt-tab", f"tab:{short_key}"
+            except OSError:
+                pass
+        try:
+            subprocess.Popen(
+                ["cmd.exe", "/c", "start", f"✻ {clean_title}", "/D", ws, "cmd.exe", "/c", str(script_path)],
+                cwd=ws,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                **_popen_detached_kwargs(),
+            )
+            return True, "win-window", f"tab:{short_key}"
+        except OSError as exc:
+            return False, str(exc), f"tab:{short_key}"
+
+    # WSL2 inside Windows Terminal (`wt.exe -w 0 new-tab wsl.exe ...`)
+    if IS_WSL:
+        wt_bin = find_windows_terminal_wt()
+        if wt_bin:
+            distro = os.environ.get("WSL_DISTRO_NAME", "").strip()
+            d_args = ["-d", distro] if distro else []
+            try:
+                subprocess.Popen(
+                    [wt_bin, "-w", "0", "new-tab", "--title", f"✻ {clean_title}", "wsl.exe", *d_args, "--cd", ws, "--", shell_bin, str(script_path)],
+                    cwd=ws,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    **_popen_detached_kwargs(),
+                )
+                return True, "wt-wsl-tab", f"tab:{short_key}"
+            except OSError:
+                pass
+
     # Linux tab / window fallbacks (`gnome-terminal --tab`, `xfce4-terminal --tab`, `konsole --new-tab`, or standalone window)
     if shutil.which("gnome-terminal"):
         proc = subprocess.run(
@@ -1887,7 +2238,7 @@ def open_in_terminal_tab(
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    start_new_session=True,
+                    **_popen_detached_kwargs(),
                 )
                 return True, f"{bin_name}-tab", f"tab:{short_key}"
             except OSError:
@@ -1938,7 +2289,7 @@ def extract_dropped_paths(pasted: str, workspace: str | None = None) -> tuple[li
         return [], ""
 
     # Quick check: does the paste look like one or more paths?
-    if not ("/" in s or s.startswith("~")):
+    if not ("/" in s or s.startswith("~") or (IS_WINDOWS and ("\\" in s or (len(s) >= 3 and s[1] == ":")))):
         return [], pasted
 
     ws = _safe_workspace(workspace)
@@ -1949,14 +2300,14 @@ def extract_dropped_paths(pasted: str, workspace: str | None = None) -> tuple[li
         return [os.path.abspath(whole)], ""
 
     try:
-        tokens = shlex.split(s)
+        tokens = [t.strip("'\"") for t in shlex.split(s, posix=(not IS_WINDOWS))] if IS_WINDOWS else shlex.split(s)
     except ValueError:
-        tokens = [s]
+        tokens = [s.strip("'\"")]
 
     rem_tokens: list[str] = []
     for tok in tokens:
         cand = os.path.expanduser(tok)
-        if not os.path.isabs(cand) and (tok.startswith("./") or "/" in tok):
+        if not os.path.isabs(cand) and (tok.startswith(("./", ".\\")) or "/" in tok or (IS_WINDOWS and "\\" in tok)):
             cand_rel = os.path.abspath(os.path.join(ws, cand))
             if os.path.exists(cand_rel):
                 found_paths.append(cand_rel)
@@ -1979,12 +2330,12 @@ def format_prompt_with_attachments(
     if not clean_atts:
         return prompt_text.strip(), []
 
-    ws_abs = os.path.abspath(_safe_workspace(workspace)).rstrip("/") + "/"
+    ws_abs = os.path.normcase(os.path.abspath(_safe_workspace(workspace))).rstrip("/\\") + os.sep
     extra_dirs: list[str] = []
     att_lines: list[str] = []
     for ap in clean_atts:
         parent_d = ap if os.path.isdir(ap) else os.path.dirname(ap)
-        if parent_d and not (parent_d.rstrip("/") + "/").startswith(ws_abs):
+        if parent_d and not (os.path.normcase(parent_d).rstrip("/\\") + os.sep).startswith(ws_abs):
             if parent_d not in extra_dirs:
                 extra_dirs.append(parent_d)
         att_lines.append(f"- @{ap}")
@@ -2013,7 +2364,7 @@ def search_attachable_files(query: str, workspace: str | None, limit: int = 9) -
     expanded = os.path.expanduser(q_raw)
     roots: list[str] = []
     name_filter = q_raw.lower()
-    if q_raw.startswith(("/", "~", "./", "../")):
+    if q_raw.startswith(("/", "~", "./", "../", ".\\", "..\\")) or (len(q_raw) >= 2 and q_raw[1] == ":"):
         if os.path.isdir(expanded):
             roots = [expanded]
             name_filter = ""
@@ -2098,7 +2449,36 @@ def search_attachable_files(query: str, workspace: str | None, limit: int = 9) -
 
 
 def pick_files_via_finder() -> list[str]:
-    """Open native macOS Finder (or Linux zenity/kdialog) multi-file chooser dialog and return POSIX paths."""
+    """Open native macOS Finder, Windows File Explorer, or Linux zenity/kdialog multi-file chooser dialog."""
+    if IS_WINDOWS:
+        ps_bin = shutil.which("powershell.exe") or shutil.which("pwsh")
+        if not ps_bin:
+            return []
+        ps_script = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$dlg = New-Object System.Windows.Forms.OpenFileDialog; "
+            "$dlg.Title = 'Attach documents, PDFs, or images to session'; "
+            "$dlg.Multiselect = $true; "
+            "if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { "
+            "$dlg.FileNames | ForEach-Object { Write-Output $_ } }"
+        )
+        try:
+            proc_w = subprocess.run(
+                [ps_bin, "-NoProfile", "-STA", "-Command", ps_script],
+                capture_output=True,
+                text=True,
+                timeout=120.0,
+                check=False,
+            )
+            if proc_w.returncode == 0 and proc_w.stdout:
+                return [
+                    ln.strip()
+                    for ln in proc_w.stdout.splitlines()
+                    if ln.strip() and os.path.exists(ln.strip())
+                ]
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return []
     if sys.platform != "darwin":
         for cmd in (
             ["zenity", "--file-selection", "--multiple", "--separator=\n", "--title=Attach files to session"],
@@ -2270,13 +2650,19 @@ def kill_session(
                         backends.append("tab")
                 for pid in (child_pid, host_pid):
                     if _pid_alive(pid):
-                        try:
-                            os.kill(pid, signal.SIGTERM)
+                        if IS_WINDOWS:
+                            terminate_process_tree(pid)
                             killed_any = True
                             if "tab" not in backends:
                                 backends.append("tab")
-                        except OSError:
-                            pass
+                        else:
+                            try:
+                                os.kill(pid, signal.SIGTERM)
+                                killed_any = True
+                                if "tab" not in backends:
+                                    backends.append("tab")
+                            except OSError:
+                                pass
         except (OSError, ValueError):
             pass
 

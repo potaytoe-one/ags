@@ -19,6 +19,35 @@ mkdir -p "${BIN_DIR}"
 chmod +x "${REPO_DIR}/ags"
 ln -sfn "${REPO_DIR}/ags" "${BIN_DIR}/ags"
 
+# Compile the optional zero-dependency Go PTY hot-path daemon (~3.5 MB, ~3-4 MB RSS/session) if Go is installed
+GO_BIN=""
+if command -v go >/dev/null 2>&1; then
+  GO_BIN="$(command -v go)"
+elif [[ -x "/opt/homebrew/bin/go" ]]; then
+  GO_BIN="/opt/homebrew/bin/go"
+elif [[ -x "/usr/local/go/bin/go" ]]; then
+  GO_BIN="/usr/local/go/bin/go"
+fi
+
+BIN_NAME="$(PYTHONPATH="${REPO_DIR}" python3 -c 'from ags_pkg.win_compat import platform_daemon_binary_name; print(platform_daemon_binary_name())')"
+mkdir -p "${REPO_DIR}/ags_pkg/bin"
+
+if [[ -n "${GO_BIN}" && -d "${REPO_DIR}/go_daemon" ]]; then
+  rm -f "${REPO_DIR}/ags_pkg/bin/${BIN_NAME}"
+  if (cd "${REPO_DIR}/go_daemon" && CGO_ENABLED=0 "${GO_BIN}" build -trimpath -ldflags="-s -w" -o "${REPO_DIR}/ags_pkg/bin/${BIN_NAME}" .); then
+    echo "✓ Compiled native Go PTY hot-path daemon -> ags_pkg/bin/${BIN_NAME}"
+  else
+    echo "Note: Go build skipped (falling back to built-in Python stdlib PTY daemon)."
+  fi
+else
+  DL_BIN="$(PYTHONPATH="${REPO_DIR}" python3 -c 'from pathlib import Path; from ags_pkg.win_compat import try_download_prebuilt_go_daemon; print(try_download_prebuilt_go_daemon(Path("'"${REPO_DIR}/ags_pkg/bin"'")))' 2>/dev/null || true)"
+  if [[ -n "${DL_BIN}" && -f "${DL_BIN}" ]]; then
+    echo "✓ Downloaded prebuilt native Go PTY daemon -> ags_pkg/bin/${BIN_NAME}"
+  else
+    echo "Note: Go compiler not detected — using built-in zero-dependency Python stdlib PTY daemon (install 'go' anytime for ~4 MB Go PTY daemons)."
+  fi
+fi
+
 # If OpenAI Codex CLI was installed under NVM (`~/.nvm/versions/node/*/bin/codex`) and isn't in BIN_DIR, expose it cleanly
 if ! command -v codex >/dev/null 2>&1 && [[ ! -e "${BIN_DIR}/codex" ]]; then
   NVM_CODEX="$(ls -1 "${HOME}"/.nvm/versions/node/*/bin/codex 2>/dev/null | tail -n 1 || true)"

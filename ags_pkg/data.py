@@ -497,12 +497,15 @@ def _decode_arg(val: Any) -> Any:
 
 
 def _extract_project_workspace(file_path: str) -> str | None:
-    if not file_path or not file_path.startswith(("/Users/", "/home/")):
+    if not file_path:
         return None
-    if "/.gemini/" in file_path or "/.codex/" in file_path or file_path.startswith(("/tmp/", "/private/tmp/")):
+    is_win_drive = len(file_path) >= 3 and file_path[1:3] in (":\\", ":/")
+    if not is_win_drive and not file_path.startswith(("/Users/", "/home/")):
+        return None
+    norm_sl = file_path.replace("\\", "/")
+    if "/.gemini/" in norm_sl or "/.codex/" in norm_sl or norm_sl.startswith(("/tmp/", "/private/tmp/")):
         return None
     p = Path(file_path)
-    # Check if inside ~/developer/<repo> or ~/Developer/<repo> or ~/documents/<repo> or ~/projects/<repo>
     parts = p.parts
     if len(parts) >= 5 and parts[1] in ("Users", "home") and parts[3].lower() in ("developer", "documents", "code", "projects"):
         candidate = Path(*parts[:5])

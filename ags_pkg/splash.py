@@ -24,13 +24,20 @@ import shutil
 import struct
 import subprocess
 import sys
-import termios
 import threading
 import time
-import tty
 import wave
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
+
+try:
+    import termios
+    import tty
+except ImportError:
+    termios = None  # type: ignore[assignment]
+    tty = None  # type: ignore[assignment]
+
+from .win_compat import IS_WINDOWS, WinConsoleVTBridge, read_selectable, write_stdout_bytes
 
 from .ansi import (
     BG_CANVAS,
@@ -297,9 +304,17 @@ def _ensure_chiptune_wav(theme: str) -> Path | None:
 
 
 def start_retro_boot_sound(theme: str) -> subprocess.Popen | None:
-    """Play the retro computer startup chime asynchronously on macOS or Linux."""
+    """Play the retro computer startup chime asynchronously on macOS, Linux, or Windows."""
     wav_p = _ensure_chiptune_wav(theme)
     if wav_p is None:
+        return None
+    if IS_WINDOWS:
+        try:
+            import winsound
+
+            winsound.PlaySound(str(wav_p), winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+        except Exception:
+            pass
         return None
     if sys.platform == "darwin" and os.path.isfile("/usr/bin/afplay"):
         cmd = ["/usr/bin/afplay", "-v", "0.34", str(wav_p)]
@@ -327,6 +342,13 @@ def start_retro_boot_sound(theme: str) -> subprocess.Popen | None:
 
 
 def _stop_sound_proc(proc: subprocess.Popen | None) -> None:
+    if IS_WINDOWS:
+        try:
+            import winsound
+
+            winsound.PlaySound(None, winsound.SND_PURGE)
+        except Exception:
+            pass
     if proc is None:
         return
     try:
@@ -856,18 +878,24 @@ def run_boot_splash_while_loading(
     stdin_fd = sys.stdin.fileno()
     stdout_fd = sys.stdout.fileno()
     orig_termios = None
-    try:
-        orig_termios = termios.tcgetattr(stdin_fd)
-        tty.setcbreak(stdin_fd)
-    except termios.error:
-        pass
+    win_bridge: WinConsoleVTBridge | None = None
+    sel_fd: Any = stdin_fd
+    if IS_WINDOWS or termios is None or tty is None:
+        win_bridge = WinConsoleVTBridge()
+        sel_fd = win_bridge.enter()
+    else:
+        try:
+            orig_termios = termios.tcgetattr(stdin_fd)
+            tty.setcbreak(stdin_fd)
+        except termios.error:
+            pass
 
     prev_grid = None
     t0 = time.monotonic()
     frame = 0
     skipped = False
     try:
-        os.write(stdout_fd, (ALT_SCREEN_ON + CURSOR_HIDE).encode("utf-8"))
+        write_stdout_bytes(stdout_fd, (ALT_SCREEN_ON + CURSOR_HIDE).encode("utf-8"))
         while True:
             elapsed = time.monotonic() - t0
             is_done = done_ev.is_set()
@@ -889,28 +917,30 @@ def run_boot_splash_while_loading(
                 gallery_footer=f" press any key to skip{sfx_tag} ",
             )
             ansi_b, prev_grid = canv.render_ansi_diff_cells(prev_grid, full=(frame == 0))
-            os.write(stdout_fd, ansi_b)
+            write_stdout_bytes(stdout_fd, ansi_b)
             frame += 1
 
             try:
-                rdy, _, _ = select.select([stdin_fd], [], [], 0.055)
+                rdy, _, _ = select.select([sel_fd], [], [], 0.055)
                 if rdy:
-                    _ = os.read(stdin_fd, 64)
+                    _ = read_selectable(sel_fd, 64)
                     skipped = True
             except OSError:
                 time.sleep(0.055)
     finally:
         if skipped:
             _stop_sound_proc(sound_proc)
-        if orig_termios is not None:
+        try:
+            write_stdout_bytes(stdout_fd, (CURSOR_SHOW + ALT_SCREEN_OFF).encode("utf-8"))
+        except OSError:
+            pass
+        if win_bridge is not None:
+            win_bridge.leave()
+        elif orig_termios is not None and termios is not None:
             try:
                 termios.tcsetattr(stdin_fd, termios.TCSADRAIN, orig_termios)
             except termios.error:
                 pass
-        try:
-            os.write(stdout_fd, (CURSOR_SHOW + ALT_SCREEN_OFF).encode("utf-8"))
-        except OSError:
-            pass
 
     done_ev.wait()
     if err_box:
@@ -951,7 +981,14 @@ def run_splash_gallery(initial_choice: str = "") -> int:
 
     stdin_fd = sys.stdin.fileno()
     stdout_fd = sys.stdout.fileno()
-    orig_termios = termios.tcgetattr(stdin_fd)
+    orig_termios = None
+    win_bridge_g: WinConsoleVTBridge | None = None
+    sel_fd_g: Any = stdin_fd
+    if IS_WINDOWS or termios is None or tty is None:
+        win_bridge_g = WinConsoleVTBridge()
+        sel_fd_g = win_bridge_g.enter()
+    else:
+        orig_termios = termios.tcgetattr(stdin_fd)
     prev_grid = None
     frame = 0
     t0 = time.monotonic()
@@ -959,8 +996,9 @@ def run_splash_gallery(initial_choice: str = "") -> int:
         start_retro_boot_sound(SPLASH_THEMES[idx][0]) if state.splash_sound else None
     )
     try:
-        tty.setraw(stdin_fd)
-        os.write(stdout_fd, (ALT_SCREEN_ON + CURSOR_HIDE).encode("utf-8"))
+        if win_bridge_g is None and tty is not None:
+            tty.setraw(stdin_fd)
+        write_stdout_bytes(stdout_fd, (ALT_SCREEN_ON + CURSOR_HIDE).encode("utf-8"))
         while True:
             t_key, t_label = SPLASH_THEMES[idx]
             cyc_el = (time.monotonic() - t0) % 3.4
@@ -991,13 +1029,13 @@ def run_splash_gallery(initial_choice: str = "") -> int:
                 gallery_footer=footer,
             )
             ansi_b, prev_grid = canv.render_ansi_diff_cells(prev_grid, full=(frame == 0))
-            os.write(stdout_fd, ansi_b)
+            write_stdout_bytes(stdout_fd, ansi_b)
             frame += 1
 
-            rdy, _, _ = select.select([stdin_fd], [], [], 0.065)
+            rdy, _, _ = select.select([sel_fd_g], [], [], 0.065)
             if not rdy:
                 continue
-            raw = os.read(stdin_fd, 32)
+            raw = read_selectable(sel_fd_g, 32)
             if not raw:
                 break
             if raw in (b"q", b"Q", b"\x03", b"\x1b"):
@@ -1041,8 +1079,11 @@ def run_splash_gallery(initial_choice: str = "") -> int:
                 break
     finally:
         _stop_sound_proc(cur_sfx)
-        termios.tcsetattr(stdin_fd, termios.TCSADRAIN, orig_termios)
-        os.write(stdout_fd, (CURSOR_SHOW + ALT_SCREEN_OFF).encode("utf-8"))
+        write_stdout_bytes(stdout_fd, (CURSOR_SHOW + ALT_SCREEN_OFF).encode("utf-8"))
+        if win_bridge_g is not None:
+            win_bridge_g.leave()
+        elif orig_termios is not None and termios is not None:
+            termios.tcsetattr(stdin_fd, termios.TCSADRAIN, orig_termios)
 
     chosen = normalize_splash_theme(state.splash_theme)
     sfx_note = " (with retro startup chime ♪)" if state.splash_sound else " (sound muted)"

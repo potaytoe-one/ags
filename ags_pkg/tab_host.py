@@ -9,20 +9,29 @@ from __future__ import annotations
 
 import argparse
 import errno
-import fcntl
 import json
 import os
-import pty
 import select
 import shutil
 import signal
 import socket
 import struct
 import sys
-import termios
 import time
-import tty
 from pathlib import Path
+
+try:
+    import fcntl
+    import pty
+    import termios
+    import tty
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+    pty = None  # type: ignore[assignment]
+    termios = None  # type: ignore[assignment]
+    tty = None  # type: ignore[assignment]
+
+from .win_compat import IS_WINDOWS
 
 AGY_DATA_DIR = Path(
     os.path.expanduser(os.environ.get("AGY_DATA_DIR", "~/.gemini/antigravity-cli"))
@@ -34,6 +43,8 @@ DEFAULT_CODEX_BIN = shutil.which("codex") or str(Path.home() / ".local" / "bin" 
 
 
 def _copy_winsize(src_fd: int, dst_fd: int) -> None:
+    if fcntl is None or termios is None:
+        return
     try:
         packed = fcntl.ioctl(src_fd, termios.TIOCGWINSZ, struct.pack("HHHH", 0, 0, 0, 0))
         fcntl.ioctl(dst_fd, termios.TIOCSWINSZ, packed)
@@ -190,8 +201,49 @@ def run_host(
     stdout_fd = sys.stdout.fileno()
     is_tty = os.isatty(stdin_fd)
 
+    if IS_WINDOWS or pty is None or not hasattr(socket, "AF_UNIX"):
+        from .pty_daemon import run_attach_client, spawn_pty_daemon
+
+        ok_d, sock_or_err, _ = spawn_pty_daemon(
+            conversation_id=cid or None,
+            title=title,
+            workspace=workspace,
+            provider=provider,
+            initial_prompt=initial_prompt,
+            extra_dirs=extra_dirs,
+            key_override=short_key if not cid else "",
+        )
+        if ok_d and os.path.exists(sock_or_err):
+            return run_attach_client(sock_or_err, title=title, provider=provider)
+        # Direct console fallback if ConPTY daemon could not start
+        started_ts = time.time()
+        proc_direct = subprocess.Popen(cmd, cwd=workspace or None)
+        _write_meta(
+            meta_path,
+            {
+                "key": short_key,
+                "cid": cid,
+                "provider": provider,
+                "title": title,
+                "workspace": workspace,
+                "pid": os.getpid(),
+                "child_pid": proc_direct.pid,
+                "tty": f"win-console:{proc_direct.pid}" if IS_WINDOWS else "",
+                "sock": "",
+                "started_at": started_ts,
+            },
+        )
+        try:
+            return proc_direct.wait()
+        finally:
+            try:
+                if meta_path.exists():
+                    meta_path.unlink()
+            except OSError:
+                pass
+
     try:
-        tty_name = os.ttyname(stdin_fd) if is_tty else ""
+        tty_name = os.ttyname(stdin_fd) if (is_tty and hasattr(os, "ttyname")) else ""
     except OSError:
         tty_name = ""
 

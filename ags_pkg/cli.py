@@ -496,7 +496,13 @@ def build_parser() -> argparse.ArgumentParser:
         prog="ags",
         description="ags — Antigravity (agy) Session Mission Control & Visualizer TUI/CLI",
     )
-    parser.add_argument("--version", action="version", version=f"ags {__version__}")
+    from .pty_daemon import pty_engine_summary
+
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"ags {__version__} (pty-engine: {pty_engine_summary()})",
+    )
     parser.add_argument(
         "-v",
         "--view",

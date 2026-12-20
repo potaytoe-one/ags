@@ -6,6 +6,9 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
+# Compiled platform-specific Go hot-path binaries (built on install / JIT)
+ags_pkg/bin/
+
 # macOS & editor files
 .DS_Store
 *.swp

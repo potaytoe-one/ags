@@ -12,13 +12,27 @@ import signal
 import socket
 import subprocess
 import sys
-import termios
 import time
-import tty
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
+
+try:
+    import termios
+    import tty
+except ImportError:
+    termios = None  # type: ignore[assignment]
+    tty = None  # type: ignore[assignment]
 
 from .ansi import Canvas, short_session_key
+from .win_compat import (
+    IS_WINDOWS,
+    WinConsoleVTBridge,
+    connect_daemon_socket,
+    is_pid_alive,
+    read_selectable,
+    write_stdout_bytes,
+)
 from .data import (
     ARCHIVE_TIMEOUT_SEC,
     DEFAULT_WORKSPACE,
@@ -78,11 +92,12 @@ class InputEvent:
 
 
 class TerminalGuard:
-    """Context manager for raw mode, alt screen, bracketed paste, and SGR-1006 mouse."""
+    """Context manager for raw mode, alt screen, bracketed paste, and SGR-1006 mouse (POSIX + Win32 VT)."""
 
     def __init__(self) -> None:
-        self.fd = sys.stdin.fileno()
+        self.fd: Any = sys.stdin.fileno()
         self.orig_attrs: list | None = None
+        self._win_bridge: WinConsoleVTBridge | None = None
         self.active = False
 
     def enter(self) -> None:
@@ -91,12 +106,16 @@ class TerminalGuard:
             return
         _PENDING_INPUT_BUF = ""
         _UTF8_DECODER.reset()
-        self.orig_attrs = termios.tcgetattr(self.fd)
-        tty.setraw(self.fd)
-        sys.stdout.write(
-            "\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1002h\x1b[?1006h"
+        if IS_WINDOWS or termios is None or tty is None:
+            self._win_bridge = WinConsoleVTBridge()
+            self.fd = self._win_bridge.enter()
+        else:
+            self.orig_attrs = termios.tcgetattr(self.fd)
+            tty.setraw(self.fd)
+        write_stdout_bytes(
+            sys.stdout.fileno(),
+            b"\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1002h\x1b[?1006h",
         )
-        sys.stdout.flush()
         self.active = True
 
     def leave(self) -> None:
@@ -107,28 +126,33 @@ class TerminalGuard:
         _UTF8_DECODER.reset()
         try:
             # 1. Disable SGR mouse & motion tracking FIRST and flush immediately
-            sys.stdout.write("\x1b[?2026l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2004l")
-            sys.stdout.flush()
+            write_stdout_bytes(
+                sys.stdout.fileno(),
+                b"\x1b[?2026l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2004l",
+            )
         except OSError:
             pass
-        # 2. Drain any in-flight trackpad momentum packets so `64;91;10M` never leaks into zsh!
+        # 2. Drain any in-flight trackpad momentum packets so `64;91;10M` never leaks into shell!
         try:
             deadline = time.monotonic() + 0.065
             while time.monotonic() < deadline:
                 rdy, _, _ = select.select([self.fd], [], [], 0.018)
                 if not rdy:
                     break
-                if not os.read(self.fd, 16384):
+                if not read_selectable(self.fd, 16384):
                     break
-            termios.tcflush(self.fd, termios.TCIFLUSH)
-        except (OSError, termios.error):
+            if termios is not None and not IS_WINDOWS:
+                termios.tcflush(self.fd, termios.TCIFLUSH)
+        except Exception:
             pass
         try:
-            sys.stdout.write("\x1b[?25h\x1b[0m\x1b[?1049l")
-            sys.stdout.flush()
+            write_stdout_bytes(sys.stdout.fileno(), b"\x1b[?25h\x1b[0m\x1b[?1049l")
         except OSError:
             pass
-        if self.orig_attrs is not None:
+        if self._win_bridge is not None:
+            self._win_bridge.leave()
+            self._win_bridge = None
+        elif self.orig_attrs is not None and termios is not None:
             try:
                 termios.tcsetattr(self.fd, termios.TCSADRAIN, self.orig_attrs)
             except termios.error:
@@ -360,10 +384,10 @@ def _parse_event_buffer(buf: str, allow_trailing_esc: bool) -> tuple[list[InputE
     return events, ""
 
 
-def _read_events(fd: int) -> list[InputEvent]:
+def _read_events(fd: Any) -> list[InputEvent]:
     global _PENDING_INPUT_BUF
     try:
-        raw = os.read(fd, 16384)
+        raw = read_selectable(fd, 16384)
     except OSError:
         return []
     if not raw and not _PENDING_INPUT_BUF:
@@ -374,7 +398,7 @@ def _read_events(fd: int) -> list[InputEvent]:
         if not rdy:
             break
         try:
-            more = os.read(fd, 16384)
+            more = read_selectable(fd, 16384)
             if not more:
                 break
             raw += more
@@ -388,7 +412,7 @@ def _read_events(fd: int) -> list[InputEvent]:
         rdy2, _, _ = select.select([fd], [], [], 0.022)
         if rdy2:
             try:
-                more2 = os.read(fd, 16384)
+                more2 = read_selectable(fd, 16384)
                 if more2:
                     decoded2 = leftover + _UTF8_DECODER.decode(more2, final=False)
                     ev2, leftover = _parse_event_buffer(decoded2, allow_trailing_esc=False)
@@ -404,34 +428,8 @@ def _read_events(fd: int) -> list[InputEvent]:
 
 
 def _write_stdout_atomic(fd: int, data: bytes) -> None:
-    """Write an entire ANSI byte frame to `fd` without intermixing non-blocking stdin EAGAIN races."""
-    if not data:
-        return
-    mv = memoryview(data)
-    total = len(mv)
-    sent = 0
-    deadline = time.monotonic() + 1.5
-    while sent < total:
-        try:
-            n = os.write(fd, mv[sent:])
-            if n <= 0:
-                break
-            sent += n
-        except BlockingIOError:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                break
-            select.select([], [fd], [], min(0.08, rem))
-        except InterruptedError:
-            continue
-        except OSError as exc:
-            if exc.errno in (11, 35):  # EAGAIN / EWOULDBLOCK on macOS/POSIX
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    break
-                select.select([], [fd], [], min(0.08, rem))
-                continue
-            break
+    """Write an entire ANSI byte frame to `fd` across macOS, Linux, and Windows."""
+    write_stdout_bytes(fd, data)
 
 
 def _pty_snap_has_overlay_or_dialog(snap: Any) -> bool:
@@ -709,7 +707,8 @@ def run_tui(initial_view: str = "grid") -> int:
         nonlocal resized
         resized = True
 
-    old_winch = signal.signal(signal.SIGWINCH, _on_winch)
+    old_winch = signal.signal(signal.SIGWINCH, _on_winch) if hasattr(signal, "SIGWINCH") else None
+    last_polled_term_sz = shutil.get_terminal_size((120, 36))
 
     stdout_fd = sys.stdout.fileno()
     prev_grid: list | None = None
@@ -778,29 +777,17 @@ def run_tui(initial_view: str = "grid") -> int:
                 md = json.loads(mp.read_text(encoding="utf-8"))
                 for pk in ("child_pid", "pid"):
                     pv = int(md.get(pk) or 0)
-                    if pv > 1:
-                        try:
-                            os.kill(pv, 0)
-                            return True
-                        except ProcessLookupError:
-                            pass
-                        except PermissionError:
-                            return True
+                    if pv > 1 and is_pid_alive(pv):
+                        return True
             except (OSError, ValueError):
                 pass
         if os.path.exists(sock_p):
-            probe_s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            probe_s.settimeout(0.04)
             try:
-                probe_s.connect(sock_p)
+                probe_s = connect_daemon_socket(sock_p, timeout=0.05)
+                probe_s.close()
                 return True
             except OSError:
                 pass
-            finally:
-                try:
-                    probe_s.close()
-                except OSError:
-                    pass
         return False
 
     def _extract_rle_text(
@@ -2483,6 +2470,10 @@ def run_tui(initial_view: str = "grid") -> int:
             running = True
             while running:
                 now_mono = time.monotonic()
+                cur_term_sz = shutil.get_terminal_size((120, 36))
+                if cur_term_sz != last_polled_term_sz:
+                    last_polled_term_sz = cur_term_sz
+                    resized = True
                 if resized:
                     resized = False
                     last_stage_switch_or_resize_mono = now_mono
@@ -4027,6 +4018,7 @@ def run_tui(initial_view: str = "grid") -> int:
                     elif k == "?":
                         dispatch_action("toggle_help", None, visible)
     finally:
-        signal.signal(signal.SIGWINCH, old_winch)
+        if hasattr(signal, "SIGWINCH") and old_winch is not None:
+            signal.signal(signal.SIGWINCH, old_winch)
 
     return 0

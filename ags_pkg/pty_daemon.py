@@ -14,10 +14,10 @@ from __future__ import annotations
 import argparse
 import base64
 import errno
-import fcntl
+import hashlib
 import json
 import os
-import pty
+import platform
 import re
 import select
 import shutil
@@ -27,15 +27,35 @@ import sqlite3
 import struct
 import subprocess
 import sys
-import termios
 import time
-import tty
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+try:
+    import fcntl
+    import pty
+    import termios
+    import tty
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+    pty = None  # type: ignore[assignment]
+    termios = None  # type: ignore[assignment]
+    tty = None  # type: ignore[assignment]
+
 from .ansi import WIDE_CONT, _EMOJI_MONO_MAP, char_width, normalize_cell_glyph, short_session_key
 from .vt_emu import DEFAULT_BG, DEFAULT_FG, RowRuns, VTCell, VTScreen, _is_color_emoji
+from .win_compat import (
+    IS_WINDOWS,
+    WinConsoleVTBridge,
+    connect_daemon_socket,
+    is_pid_alive,
+    is_valid_external_tty,
+    platform_daemon_binary_name,
+    read_selectable,
+    try_download_prebuilt_go_daemon,
+    write_stdout_bytes,
+)
 
 AGY_DATA_DIR = Path(
     os.path.expanduser(os.environ.get("AGY_DATA_DIR", "~/.gemini/antigravity-cli"))
@@ -70,6 +90,12 @@ def _find_codex_bin() -> str:
         Path("/usr/local/bin/codex"),
         Path("/usr/bin/codex"),
     ]
+    if IS_WINDOWS:
+        appdata = os.environ.get("APPDATA", "")
+        if appdata:
+            candidates.insert(0, Path(appdata) / "npm" / "codex.cmd")
+            candidates.insert(1, Path(appdata) / "npm" / "codex.exe")
+        candidates.append(home / ".local" / "bin" / "codex.exe")
     nvm_bins = sorted(home.glob(".nvm/versions/node/*/bin/codex"))
     if nvm_bins:
         candidates.append(nvm_bins[-1])
@@ -87,8 +113,140 @@ DEFAULT_AGY_BIN = shutil.which("agy") or str(Path.home() / ".local" / "bin" / "a
 DEFAULT_CLAUDE_BIN = shutil.which("claude") or str(Path.home() / ".local" / "bin" / "claude")
 DEFAULT_CODEX_BIN = _find_codex_bin()
 
+_GO_DAEMON_CACHE: tuple[float, str] = (0.0, "")
+
+
+def _platform_arch_tag() -> str:
+    return f"{sys.platform}-{platform.machine().lower()}"
+
+
+def _find_go_compiler() -> str:
+    found = shutil.which("go")
+    if found:
+        return found
+    win_go = os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Go", "bin", "go.exe")
+    for cand in ("/opt/homebrew/bin/go", "/usr/local/go/bin/go", "/usr/local/bin/go", "/usr/bin/go", win_go):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return ""
+
+
+def find_go_pty_daemon(allow_jit_build: bool = True) -> str:
+    """Locate (or auto-compile / download on Windows) the compiled native Go `ags-pty-daemon` binary.
+
+    Returns `""` when `AGS_PTY_ENGINE=python` (on POSIX) or when neither a prebuilt binary nor Go compiler is present,
+    causing `spawn_pty_daemon` to fall back transparently to pure-Python stdlib `pty_daemon` on macOS/Linux.
+    """
+    global _GO_DAEMON_CACHE
+    engine_pref = os.environ.get("AGS_PTY_ENGINE", "auto").strip().lower()
+    if engine_pref in ("python", "py", "off", "0") and not IS_WINDOWS:
+        return ""
+    env_bin = os.environ.get("AGS_GO_DAEMON_BIN", "").strip()
+    if env_bin and os.path.isfile(env_bin):
+        return env_bin
+
+    now_m = time.monotonic()
+    if _GO_DAEMON_CACHE[1] and (now_m - _GO_DAEMON_CACHE[0]) < 30.0 and os.path.isfile(_GO_DAEMON_CACHE[1]):
+        return _GO_DAEMON_CACHE[1]
+
+    tag = _platform_arch_tag()
+    std_bin_name = platform_daemon_binary_name()
+    exe_ext = ".exe" if IS_WINDOWS else ""
+    pkg_dir = Path(__file__).resolve().parent
+    repo_root = pkg_dir.parent
+    go_src_dir = repo_root / "go_daemon"
+    user_bin_dir = AGY_DATA_DIR / "bin"
+
+    candidates = [
+        pkg_dir / "bin" / std_bin_name,
+        pkg_dir / "bin" / f"ags-pty-daemon-{tag}{exe_ext}",
+        user_bin_dir / std_bin_name,
+        user_bin_dir / f"ags-pty-daemon-{tag}{exe_ext}",
+    ]
+    path_bin = shutil.which("ags-pty-daemon")
+    if path_bin:
+        candidates.append(Path(path_bin))
+
+    src_hash = ""
+    go_files = sorted(go_src_dir.glob("*.go")) if go_src_dir.is_dir() else []
+    if go_files:
+        h = hashlib.sha256()
+        for gf in go_files:
+            try:
+                h.update(gf.name.encode("utf-8"))
+                h.update(gf.read_bytes())
+            except OSError:
+                pass
+        src_hash = h.hexdigest()[:12]
+
+    if allow_jit_build and go_files and src_hash:
+        go_bin = _find_go_compiler()
+        stamped_bin = user_bin_dir / f"ags-pty-daemon-{tag}-{src_hash}{exe_ext}"
+        if stamped_bin.is_file() and (IS_WINDOWS or os.access(stamped_bin, os.X_OK)):
+            _GO_DAEMON_CACHE = (now_m, str(stamped_bin))
+            return str(stamped_bin)
+        newest_src_mt = max((gf.stat().st_mtime for gf in go_files), default=0.0)
+        for pkg_pre in (pkg_dir / "bin" / std_bin_name, pkg_dir / "bin" / f"ags-pty-daemon-{tag}{exe_ext}"):
+            if pkg_pre.is_file() and (IS_WINDOWS or os.access(pkg_pre, os.X_OK)) and pkg_pre.stat().st_mtime >= newest_src_mt - 0.5:
+                _GO_DAEMON_CACHE = (now_m, str(pkg_pre))
+                return str(pkg_pre)
+        if go_bin:
+            try:
+                user_bin_dir.mkdir(parents=True, exist_ok=True)
+                tmp_out = user_bin_dir / f".ags-pty-daemon-{tag}.{os.getpid()}.tmp{exe_ext}"
+                env_b = os.environ.copy()
+                env_b["CGO_ENABLED"] = "0"
+                proc = subprocess.run(
+                    [go_bin, "build", "-trimpath", "-ldflags=-s -w", "-o", str(tmp_out), "."],
+                    cwd=str(go_src_dir),
+                    env=env_b,
+                    capture_output=True,
+                    timeout=25.0,
+                    check=False,
+                )
+                if proc.returncode == 0 and tmp_out.is_file():
+                    if not IS_WINDOWS:
+                        os.chmod(tmp_out, 0o755)
+                    os.replace(tmp_out, stamped_bin)
+                    for old_b in user_bin_dir.glob(f"ags-pty-daemon-{tag}-*{exe_ext}"):
+                        if old_b != stamped_bin:
+                            try:
+                                old_b.unlink()
+                            except OSError:
+                                pass
+                    _GO_DAEMON_CACHE = (now_m, str(stamped_bin))
+                    return str(stamped_bin)
+                try:
+                    if tmp_out.exists():
+                        tmp_out.unlink()
+                except OSError:
+                    pass
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+    for cand in candidates:
+        if cand.is_file() and (IS_WINDOWS or os.access(cand, os.X_OK)):
+            _GO_DAEMON_CACHE = (now_m, str(cand))
+            return str(cand)
+
+    if IS_WINDOWS and allow_jit_build:
+        dl = try_download_prebuilt_go_daemon(user_bin_dir)
+        if dl:
+            _GO_DAEMON_CACHE = (now_m, dl)
+            return dl
+    return ""
+
+
+def pty_engine_summary() -> str:
+    go_d = find_go_pty_daemon(allow_jit_build=True)
+    if go_d:
+        return "go native"
+    return "python stdlib"
+
 
 def _set_winsize(fd: int, cols: int, rows: int) -> None:
+    if fcntl is None or termios is None:
+        return
     try:
         cols_c = max(10, min(500, int(cols)))
         rows_c = max(4, min(250, int(rows)))
@@ -99,21 +257,21 @@ def _set_winsize(fd: int, cols: int, rows: int) -> None:
 
 
 def _get_winsize(fd: int, fallback: tuple[int, int] = (120, 36)) -> tuple[int, int]:
-    try:
-        packed = fcntl.ioctl(fd, termios.TIOCGWINSZ, struct.pack("HHHH", 0, 0, 0, 0))
-        rows, cols, _, _ = struct.unpack("HHHH", packed)
-        if cols > 0 and rows > 0:
-            return cols, rows
-    except OSError:
-        pass
+    if fcntl is not None and termios is not None:
+        try:
+            packed = fcntl.ioctl(fd, termios.TIOCGWINSZ, struct.pack("HHHH", 0, 0, 0, 0))
+            rows, cols, _, _ = struct.unpack("HHHH", packed)
+            if cols > 0 and rows > 0:
+                return cols, rows
+        except OSError:
+            pass
     sz = shutil.get_terminal_size(fallback)
     return sz.columns, sz.lines
 
 
 def _is_real_external_tty(tty_val: str) -> bool:
-    """Return True only if `tty_val` is an active external `/dev/tty*` or `/dev/pts/*` device (never internal `tty=""`)."""
-    t = (tty_val or "").strip()
-    return bool(t and (t.startswith("/dev/tty") or t.startswith("/dev/pts/")) and os.path.exists(t))
+    """Return True only if `tty_val` is an active external `/dev/tty*`, `/dev/pts/*`, or `win-console:<pid>`."""
+    return is_valid_external_tty(tty_val)
 
 
 def _write_all(fd: int, data: bytes) -> bool:
@@ -542,6 +700,10 @@ def run_daemon(
                 cmd.extend(["--add-dir", d])
         if initial_prompt and not auto_slash:
             cmd.extend(["-i", initial_prompt])
+
+    if pty is None or not hasattr(socket, "AF_UNIX"):
+        sys.stderr.write("ags: Python POSIX pty_daemon requires Go ConPTY daemon on Windows.\n")
+        return 1
 
     server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server_sock.bind(str(sock_path))
@@ -1177,9 +1339,9 @@ def run_daemon(
 
 
 def run_attach_client(sock_path_str: str, title: str = "", provider: str = "agy") -> int:
-    """Attach a standalone `Terminal.app` window directly to an existing `pty_daemon` socket.
+    """Attach a standalone Terminal window (macOS, Linux, or Windows Terminal) directly to an existing `pty_daemon` socket.
 
-    Pressing `Ctrl+]` (or closing the window) detaches cleanly back to `ags` WITHOUT killing the session!
+    Pressing `Ctrl+G` or `Ctrl+]` (or closing the window) detaches cleanly back to `ags` WITHOUT killing the session!
     """
     stdin_fd = sys.stdin.fileno()
     stdout_fd = sys.stdout.fileno()
@@ -1187,23 +1349,24 @@ def run_attach_client(sock_path_str: str, title: str = "", provider: str = "agy"
         sys.stderr.write("ags attach: requires a TTY\n")
         return 1
 
-    try:
-        my_tty = os.ttyname(stdin_fd)
-    except OSError:
-        my_tty = ""
+    if IS_WINDOWS:
+        my_tty = f"win-console:{os.getpid()}"
+    else:
+        try:
+            my_tty = os.ttyname(stdin_fd) if hasattr(os, "ttyname") else ""
+        except OSError:
+            my_tty = ""
 
     cols, rows = _get_winsize(stdout_fd)
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        sock.connect(sock_path_str)
+        sock = connect_daemon_socket(sock_path_str, timeout=1.5)
     except OSError as exc:
         sys.stderr.write(f"ags: session socket unavailable ({exc})\n")
         return 1
 
     prov_lbl = provider if provider in ("claude", "codex") else "agy"
     clean_t = (title or prov_lbl).replace("\n", " ").replace("\r", " ")[:54]
-    sys.stdout.write(f"\x1b]0;● {prov_lbl} · {clean_t} (Ctrl+G to dock back into ags)\x07")
-    sys.stdout.flush()
+    write_stdout_bytes(stdout_fd, f"\x1b]0;● {prov_lbl} · {clean_t} (Ctrl+G to dock back into ags)\x07".encode("utf-8"))
 
     hello = json.dumps({"action": "attach_raw", "cols": cols, "rows": rows, "tty": my_tty}) + "\n"
     sock.sendall(hello.encode("utf-8"))
@@ -1214,41 +1377,53 @@ def run_attach_client(sock_path_str: str, title: str = "", provider: str = "agy"
         nonlocal winch_pending
         winch_pending = True
 
-    old_winch = signal.signal(signal.SIGWINCH, _on_winch)
-    orig_attrs = termios.tcgetattr(stdin_fd)
+    old_winch = signal.signal(signal.SIGWINCH, _on_winch) if hasattr(signal, "SIGWINCH") else None
+    orig_attrs = None
+    win_bridge: WinConsoleVTBridge | None = None
+    sel_in: Any = stdin_fd
+    if IS_WINDOWS or termios is None or tty is None:
+        win_bridge = WinConsoleVTBridge()
+        sel_in = win_bridge.enter()
+    else:
+        orig_attrs = termios.tcgetattr(stdin_fd)
+    last_dims = (cols, rows)
     try:
-        tty.setraw(stdin_fd)
+        if win_bridge is None and tty is not None:
+            tty.setraw(stdin_fd)
         while True:
+            cur_dims = _get_winsize(stdout_fd)
+            if cur_dims != last_dims:
+                last_dims = cur_dims
+                winch_pending = True
             if winch_pending:
                 winch_pending = False
-                nc, nr = _get_winsize(stdout_fd)
+                nc, nr = last_dims
                 try:
                     sock.sendall(f"\x00RESIZE:{nc},{nr}\x00".encode("ascii"))
                 except OSError:
                     break
 
             try:
-                rdy, _, _ = select.select([stdin_fd, sock.fileno()], [], [], 0.25)
+                rdy, _, _ = select.select([sel_in, sock], [], [], 0.20)
             except (OSError, ValueError):
                 continue
 
-            if sock.fileno() in rdy:
+            if sock in rdy:
                 try:
                     data = sock.recv(32768)
                 except OSError:
                     break
                 if not data:
                     break
-                _write_all(stdout_fd, data)
+                write_stdout_bytes(stdout_fd, data)
 
-            if stdin_fd in rdy:
+            if sel_in in rdy:
                 try:
-                    inp = os.read(stdin_fd, 8192)
+                    inp = read_selectable(sel_in, 8192)
                 except OSError:
                     break
                 if not inp:
                     break
-                # `Ctrl+G` (`\x07`) or `Ctrl+]` (`\x1d`) docks the window back into `ags` immediately without stopping the agent!
                 if b"\x07" in inp or b"\x1d" in inp:
                     break
                 try:
@@ -1256,18 +1431,21 @@ def run_attach_client(sock_path_str: str, title: str = "", provider: str = "agy"
                 except OSError:
                     break
     finally:
-        signal.signal(signal.SIGWINCH, old_winch)
-        try:
-            termios.tcsetattr(stdin_fd, termios.TCSADRAIN, orig_attrs)
-        except termios.error:
-            pass
+        if hasattr(signal, "SIGWINCH") and old_winch is not None:
+            signal.signal(signal.SIGWINCH, old_winch)
+        if win_bridge is not None:
+            win_bridge.leave()
+        elif orig_attrs is not None and termios is not None:
+            try:
+                termios.tcsetattr(stdin_fd, termios.TCSADRAIN, orig_attrs)
+            except termios.error:
+                pass
         try:
             sock.close()
         except OSError:
             pass
         try:
-            sys.stdout.write("\x1b[0m\x1b[?25h\r\n")
-            sys.stdout.flush()
+            write_stdout_bytes(stdout_fd, b"\x1b[0m\x1b[?25h\r\n")
         except OSError:
             pass
     return 0
@@ -1312,6 +1490,8 @@ class EmbeddedPtyClient:
         self.last_snap: PtySnapshot = PtySnapshot()
         self._raw_stream_mode: bool = False
         self._fallback_vt: VTScreen | None = None
+        self._daemon_engine: str = ""
+        self._go_sb_sig: tuple[str, int, int, int] = ("", 0, 0, 0)
         self._fallback_cid: str = ""
         self._expected_cid: str = ""
         self._expected_provider: str = "agy"
@@ -1349,6 +1529,8 @@ class EmbeddedPtyClient:
         self._rx_buf.clear()
         self._raw_stream_mode = False
         self._fallback_vt = None
+        self._daemon_engine = ""
+        self._go_sb_sig = ("", 0, 0, 0)
         self._active_raw_sb = []
         self._active_sb_sig = ("", 0, 0, 0)
         self._last_sb_stat_mono = 0.0
@@ -1384,23 +1566,14 @@ class EmbeddedPtyClient:
             self._expected_cid = ""
             self._expected_provider = "agy"
         self._drop_socket()
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
-            try:
-                s.setsockopt(socket.SOL_SOCKET, opt, 1048576)
-            except OSError:
-                pass
-        s.settimeout(0.85)
         try:
-            s.connect(sock_path)
+            s = connect_daemon_socket(sock_path, timeout=0.85)
         except OSError:
-            try:
-                s.close()
-            except OSError:
-                pass
             return False
         self.sock = s
         self.sock_path = sock_path
+        md_init = self._read_companion_json(sock_path)
+        self._daemon_engine = str(md_init.get("engine") or "").strip()
         self.last_snap = PtySnapshot()
         return True
 
@@ -1506,6 +1679,83 @@ class EmbeddedPtyClient:
         if len(row) < cols:
             row.extend([blank] * (cols - len(row)))
         return row[:cols]
+
+    @staticmethod
+    def _vt_cells_to_rle_row(row: list[VTCell]) -> RowRuns:
+        runs: RowRuns = []
+        cur_chars: list[str] = []
+        cur_fg = ""
+        cur_bg = ""
+        cur_fl = -1
+        for ch, fg, bg, fl in row:
+            if ch == WIDE_CONT:
+                continue
+            if cur_fl == -1:
+                cur_chars = [ch]
+                cur_fg, cur_bg, cur_fl = fg, bg, fl
+            elif fg == cur_fg and bg == cur_bg and fl == cur_fl:
+                cur_chars.append(ch)
+            else:
+                runs.append(["".join(cur_chars), cur_fg, cur_bg, cur_fl])
+                cur_chars = [ch]
+                cur_fg, cur_bg, cur_fl = fg, bg, fl
+        if cur_chars:
+            runs.append(["".join(cur_chars), cur_fg, cur_bg, cur_fl])
+        return runs
+
+    def _sync_go_daemon_transcript_sb(
+        self,
+        res: dict[str, Any],
+        rle_rpc: list[RowRuns],
+        cols: int,
+        now_mono: float,
+    ) -> int:
+        """Seed or refresh pre-session disk transcript history into the native Go daemon's scrollback ring."""
+        cur_sb_len = int(res.get("sb_len") or 0)
+        pushed_sb = int(res.get("pushed_sb") or 0)
+        # If child CLI natively pushes lines into Go's 12,000-line scrollback (`claude`/`codex`) and already has >=60 lines,
+        # Go's own ring buffer is authoritative!
+        if pushed_sb > 0 and cur_sb_len >= 60:
+            return cur_sb_len
+        if not self.sock_path:
+            return cur_sb_len
+        busy_now = bool(res.get("busy", False))
+        check_iv = 2.0 if busy_now else 0.75
+        if self._go_sb_sig[0] and self._go_sb_sig[3] == cols and (now_mono - self._last_sb_stat_mono) < check_iv:
+            return cur_sb_len
+        self._last_sb_stat_mono = now_mono
+        cid_v, prov_v = self._effective_cid_and_provider(self.sock_path)
+        if len(cid_v) < 12 or cid_v.startswith(("new", "frk")):
+            return cur_sb_len
+        try:
+            from .data import get_transcript_file_sig
+
+            _tp_s, mtime_ns, f_size = get_transcript_file_sig(cid_v, provider=prov_v)
+        except Exception:
+            return cur_sb_len
+        if f_size <= 0:
+            return cur_sb_len
+        new_sig = (cid_v, mtime_ns, f_size, cols)
+        if new_sig == self._go_sb_sig and cur_sb_len > 0:
+            return cur_sb_len
+        _, _, raw_rows = self._load_compiled_transcript_rows(cid_v, prov_v, cols)
+        self._go_sb_sig = new_sig
+        if not raw_rows:
+            return cur_sb_len
+        anchor_grid = [self._rle_row_to_vt_cells(rr, cols) for rr in rle_rpc]
+        deduped = self._trim_scrollback_overlap(raw_rows, anchor_grid, cols)
+        if not deduped:
+            return cur_sb_len
+        rle_payload = [self._vt_cells_to_rle_row(r) for r in deduped[-4500:]]
+        seed_res = self._rpc({
+            "action": "seed_sb",
+            "only_if_lt": 60,
+            "replace": (pushed_sb == 0),
+            "rle": rle_payload,
+        })
+        if seed_res and seed_res.get("ok"):
+            return int(seed_res.get("sb_len") or cur_sb_len)
+        return cur_sb_len
 
     @classmethod
     def _make_history_divider_rows(cls, cols: int, trailing_blank: bool = False) -> list[list[VTCell]]:
@@ -1613,35 +1863,29 @@ class EmbeddedPtyClient:
     @staticmethod
     def _force_daemon_immediate_resize(target_path: str, cols: int, rows: int) -> None:
         """Force immediate SIGWINCH resize even on pre-existing daemons running a continuous spinner."""
-        rs = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        rs.settimeout(0.15)
+        rs: socket.socket | None = None
         try:
-            rs.connect(target_path)
+            rs = connect_daemon_socket(target_path, timeout=0.15)
             pkt = json.dumps({"action": "attach_raw", "cols": cols, "rows": rows, "tty": "ags-sync"}) + "\n"
             rs.sendall(pkt.encode("utf-8"))
         except OSError:
             pass
         finally:
-            try:
-                rs.close()
-            except OSError:
-                pass
+            if rs is not None:
+                try:
+                    rs.close()
+                except OSError:
+                    pass
 
     def _seed_scrollback_from_daemon(
         self, target_path: str, cols: int, rows: int, force_sync_dims: bool = False
     ) -> tuple[int, int, list[list[VTCell]]]:
         """Pipelined ~25ms fetch of up to 3,600 lines of genuine native VT100 scrollback from `pty_daemon`."""
-        ps = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
-            try:
-                ps.setsockopt(socket.SOL_SOCKET, opt, 1048576)
-            except OSError:
-                pass
-        ps.settimeout(0.25)
+        ps: socket.socket | None = None
         seeded: list[list[VTCell]] = []
         d_cols, d_rows = cols, rows
         try:
-            ps.connect(target_path)
+            ps = connect_daemon_socket(target_path, timeout=0.25)
             rx = bytearray()
 
             def _recv_json() -> dict[str, Any] | None:
@@ -1699,10 +1943,11 @@ class EmbeddedPtyClient:
         except (OSError, ValueError):
             pass
         finally:
-            try:
-                ps.close()
-            except OSError:
-                pass
+            if ps is not None:
+                try:
+                    ps.close()
+                except OSError:
+                    pass
         return d_cols, d_rows, seeded
 
     def _load_compiled_transcript_rows(
@@ -1870,15 +2115,9 @@ class EmbeddedPtyClient:
         if len(daemon_sb) < 60:
             _sb_cid, _sb_mtime, _sb_size, raw_sb = self._seed_scrollback_from_transcript(target_path, eff_c)
 
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
-            try:
-                s.setsockopt(socket.SOL_SOCKET, opt, 1048576)
-            except OSError:
-                pass
-        s.settimeout(0.85)
+        s: socket.socket | None = None
         try:
-            s.connect(target_path)
+            s = connect_daemon_socket(target_path, timeout=0.85)
             hello = json.dumps({"action": "attach_raw", "cols": eff_c, "rows": eff_r, "tty": ""}) + "\n"
             s.sendall(hello.encode("utf-8"))
             vt = VTScreen(cols=eff_c, rows=eff_r, scrollback_limit=12000)
@@ -1915,10 +2154,11 @@ class EmbeddedPtyClient:
             self._synced_at_pushed_sb = vt.total_pushed_scrollback
             s.setblocking(False)
         except OSError:
-            try:
-                s.close()
-            except OSError:
-                pass
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
             return False
         self.sock = s
         self.sock_path = target_path
@@ -2146,15 +2386,27 @@ class EmbeddedPtyClient:
             self._expected_provider = expected_provider
         if self._raw_stream_mode and self.sock is not None:
             return self._poll_raw_fallback(cols, rows, scroll_offset)
-        # Always prefer direct raw ANSI streaming into our local up-to-date `VTScreen` so pre-existing
-        # live daemons immediately get full `CSI Z` (CBT), `CSI I` (CHT), `CSI b` (REP), and NBSP fixes!
-        if self.sock_path and os.path.exists(self.sock_path) and self._enter_raw_fallback(cols, rows):
-            return self._poll_raw_fallback(cols, rows, scroll_offset)
         if self.sock is None and self.sock_path:
             self.ensure_connected(self.sock_path)
+        # Native Go `ags-pty-daemon` runs the full up-to-date VT100 stream engine in compiled Go:
+        # stay on the ultra-fast JSON `snap` RPC path (0 Python VT parsing!). Only use `_enter_raw_fallback`
+        # for pre-existing Python daemons (`self._daemon_engine != "go"`).
+        if self._daemon_engine != "go":
+            if self.sock_path and os.path.exists(self.sock_path) and self._enter_raw_fallback(cols, rows):
+                return self._poll_raw_fallback(cols, rows, scroll_offset)
         if self.sock is None:
             return PtySnapshot()
         prev = self.last_snap
+        if (
+            prev.rle_rows
+            and (cols, rows) != (prev.cols, prev.rows)
+            and cols >= 16
+            and rows >= 5
+            and not prev.detached
+        ):
+            self._pre_resize_rows = list(prev.rle_rows)
+            self._pre_resize_cursor = (prev.cx, prev.cy)
+            self._last_resize_mono = time.monotonic()
         req = {
             "action": "snap",
             "seq": prev.seq if (prev.cols == cols and prev.rows == rows) else 0,
@@ -2166,10 +2418,27 @@ class EmbeddedPtyClient:
         res = self._rpc(req)
         if not res or not res.get("ok"):
             # If daemon socket is still present on disk (e.g. legacy >8KB live daemon), use raw stream fallback!
-            if self.sock_path and os.path.exists(self.sock_path) and self._enter_raw_fallback(cols, rows):
+            if self._daemon_engine != "go" and self.sock_path and os.path.exists(self.sock_path) and self._enter_raw_fallback(cols, rows):
                 return self._poll_raw_fallback(cols, rows, scroll_offset)
             return PtySnapshot()
+        pushed_now = int(res.get("pushed_sb") or 0)
+        delta_pushed = max(0, pushed_now - self._last_pushed_sb) if self._last_pushed_sb > 0 else 0
+        self._last_pushed_sb = pushed_now
+        if scroll_offset > 0 and delta_pushed > 0:
+            sb_cap = int(res.get("sb_len") or 0)
+            scroll_offset = min(sb_cap, scroll_offset + delta_pushed)
+            res2 = self._rpc({
+                "action": "snap",
+                "seq": 0,
+                "prev_off": -1,
+                "off": scroll_offset,
+                "cols": cols,
+                "rows": rows,
+            })
+            if res2 and res2.get("ok"):
+                res = res2
         if res.get("unchanged") and prev.rle_rows:
+            now_u = time.monotonic()
             prev.cid = str(res.get("cid") or prev.cid)
             det_tty_u = str(res.get("detached_tty") or "").strip()
             is_det_u = bool(res.get("detached")) and _is_real_external_tty(det_tty_u)
@@ -2178,11 +2447,14 @@ class EmbeddedPtyClient:
             prev.busy = bool(res.get("busy"))
             prev.last_out_ts = float(res.get("last_out_ts") or prev.last_out_ts)
             prev.last_in_ts = float(res.get("last_in_ts") or prev.last_in_ts)
-            prev.scrollback_len = int(res.get("sb_len") or prev.scrollback_len)
+            sb_u = int(res.get("sb_len") or prev.scrollback_len)
+            if self._daemon_engine == "go":
+                sb_u = self._sync_go_daemon_transcript_sb(res, prev.rle_rows, cols, now_u)
+            prev.scrollback_len = sb_u
             if (
                 not prev.cursor_visible
                 and self._last_cvis_mono > 0
-                and (time.monotonic() - self._last_cvis_mono) >= 0.22
+                and (now_u - self._last_cvis_mono) >= 0.22
             ):
                 prev.cursor_visible = False
             return prev
@@ -2201,6 +2473,8 @@ class EmbeddedPtyClient:
             self._stable_cx = raw_cx
             self._stable_cy = raw_cy
             self._last_cvis_mono = now_mono
+            if (now_mono - self._last_resize_mono) > 0.18:
+                self._pre_resize_rows = []
             eff_cx, eff_cy, eff_cvis = raw_cx, raw_cy, (snap_off == 0)
         elif self._last_cvis_mono > 0 and (now_mono - self._last_cvis_mono) < 0.22 and snap_off == 0:
             eff_cx = min(max(0, self._stable_cx), max(0, snap_cols - 1))
@@ -2210,6 +2484,9 @@ class EmbeddedPtyClient:
             eff_cx, eff_cy, eff_cvis = raw_cx, raw_cy, False
 
         rle_rpc = res.get("rle") or []
+        sb_total_now = int(res.get("sb_len") or 0)
+        if self._daemon_engine == "go":
+            sb_total_now = self._sync_go_daemon_transcript_sb(res, rle_rpc, snap_cols, now_mono)
         if snap_off == 0 and (now_mono - self._last_resize_mono) < 2.8:
             nb_rpc = sum(1 for rr in rle_rpc if "".join(str(x[0]) for x in rr).strip())
             if nb_rpc <= 2 and self._pre_resize_rows:
@@ -2232,7 +2509,7 @@ class EmbeddedPtyClient:
             app_cursor=bool(res.get("app_cursor", False)),
             bracketed_paste=bool(res.get("bpaste", False)),
             alt_screen=bool(res.get("alt", False)),
-            scrollback_len=int(res.get("sb_len") or 0),
+            scrollback_len=sb_total_now,
             scroll_offset=snap_off,
             detached=bool(res.get("detached", False)) and _is_real_external_tty(str(res.get("detached_tty") or "")),
             detached_tty=(
@@ -2294,16 +2571,8 @@ def spawn_pty_daemon(
                 ex_sock = str(md_chk.get("sock") or sock_path)
                 for pk in ("child_pid", "pid"):
                     pv = int(md_chk.get(pk) or 0)
-                    if pv > 1:
-                        try:
-                            os.kill(pv, 0)
-                            if os.path.exists(ex_sock):
-                                return True, ex_sock, short_key
-                        except ProcessLookupError:
-                            pass
-                        except PermissionError:
-                            if os.path.exists(ex_sock):
-                                return True, ex_sock, short_key
+                    if pv > 1 and is_pid_alive(pv) and os.path.exists(ex_sock):
+                        return True, ex_sock, short_key
             except (OSError, ValueError):
                 pass
 
@@ -2323,10 +2592,14 @@ def spawn_pty_daemon(
                 bin_path = found
 
     ags_root = str(Path(__file__).resolve().parent.parent)
-    cmd = [
-        sys.executable,
-        "-m",
-        "ags_pkg.pty_daemon",
+    go_daemon_bin = find_go_pty_daemon(allow_jit_build=True)
+    if IS_WINDOWS and not go_daemon_bin:
+        return (
+            False,
+            "Native Windows ConPTY requires ags-pty-daemon.exe (run install.ps1 or install Go 1.22+)",
+            short_key,
+        )
+    serve_args = [
         "serve",
         "--bin",
         bin_path,
@@ -2345,6 +2618,11 @@ def spawn_pty_daemon(
         "--rows",
         str(max(6, int(rows))),
     ]
+    cmd = (
+        [go_daemon_bin, *serve_args]
+        if go_daemon_bin
+        else [sys.executable, "-m", "ags_pkg.pty_daemon", *serve_args]
+    )
     if initial_prompt:
         cmd.extend(["--prompt", initial_prompt])
     if fork_session:
@@ -2363,16 +2641,19 @@ def spawn_pty_daemon(
 
     env = os.environ.copy()
     env["PYTHONPATH"] = ags_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    popen_kwargs: dict[str, Any] = {
+        "cwd": workspace if os.path.isdir(workspace) else os.path.expanduser("~"),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "env": env,
+    }
+    if IS_WINDOWS:
+        popen_kwargs["creationflags"] = 0x00000008 | 0x00000200
+    else:
+        popen_kwargs["start_new_session"] = True
     try:
-        subprocess.Popen(
-            cmd,
-            cwd=workspace if os.path.isdir(workspace) else os.path.expanduser("~"),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=env,
-            start_new_session=True,
-        )
+        subprocess.Popen(cmd, **popen_kwargs)
     except OSError as exc:
         return False, str(exc), short_key
 
