@@ -80,8 +80,7 @@ ags
 ## 2. How to Use `ags` (Daily Workflow)
 
 ### A. Launching & Startup Screen
-Type `ags` in any terminal:
-- Plays one of **10 shuffled retro computer & vintage CRT boot screens** (DEC VT100 phosphor terminal, 1984 compact 128K desktop, IBM PC 640K ROM BIOS POST, Commodore 64 BASIC V2, 5.25" floppy disk drive, PDP-11 dual magtape mainframe, cozy pixel cat on CRT, C2N Datasette tape loader, 1981 CRT arcade ROM, and guidance computer telemetry CRT — with staggered hardware boot progress & retro startup chimes) while restoring your sessions. Press **any key** to skip straight to the Board.
+Type `ags` in any terminal (press **any key** during startup to skip straight to the Board):
 - Customize or mute the startup screen anytime:
   ```bash
   ags splash                 # Interactive gallery (←→ / Space preview, M mute/unmute, S shuffle, 0 off)
@@ -203,7 +202,7 @@ ags pin <id-or-title>                                # Pin a session (`ags unpin
 ags rename <id-or-title> "New Title"                 # Set a custom session title
 ags archive <id-or-title>                            # Kill & archive a session (`ags unarchive <id>` to restore)
 ags restore                                          # Wake all pinned & `✦` boot sessions straight into `ags` embedded PTYs
-ags splash                                           # Interactive retro computer boot screen & chime picker
+ags splash                                           # Interactive startup screen & chime picker
 ags splash --set shuffle                             # Choose `shuffle`, `1`–`10`, or `off`
 ags splash --mute                                    # Mute retro startup jingle (`--sound` to enable)
 ```
@@ -229,7 +228,7 @@ All per-user runtime state stays strictly on your own machine outside the repo:
 - `pyproject.toml` — Zero-dependency PEP 621 package metadata for `uv tool install` / `pipx install`
 - `install.sh` — 1-command macOS, Linux & WSL2 installer (`~/.local/bin/ags` + native Go daemon build)
 - `install.ps1` — 1-command native Windows 10/11 PowerShell installer (`~/.local/bin/ags.cmd` + Go ConPTY build / prebuilt fetch)
-- `LICENSE` — MIT + NO CLAUDE License (`MITNC-1.0`)
+- `LICENSE` — Non-Commercial Personal Use + NO CLAUDE Software License (`NCPU-NC-1.0`)
 - `ags_pkg/cli.py` — CLI argument parser & subcommands
 - `ags_pkg/tui.py` — Full-screen Truecolor + SGR-1006 mouse event loop & input router
 - `ags_pkg/win_compat.py` — Native Windows Win32 Console VT + mouse input bridge, Winsock TCP bridge, & prebuilt release fetcher
@@ -239,10 +238,10 @@ All per-user runtime state stays strictly on your own machine outside the repo:
 - `ags_pkg/ansi.py` — 24-bit Truecolor cell `Canvas`, differential ANSI renderer, and Unicode width normalizer
 - `ags_pkg/mux.py` — macOS, Windows, WSL2 & Linux window pop-out, focus, dock, clipboard, and Git worktree isolation engine
 - `ags_pkg/data.py` — `agy`, `claude`, and `codex` transcript scanner, pin ordering, and 72-hour auto-archive engine
-- `ags_pkg/splash.py` — 10 animated retro computer & CRT boot screens, staggered boot progress, & startup chime WAV synthesizer
+- `ags_pkg/splash.py` — Startup screen renderer & chime `.wav` synthesizer
 
 ---
 
 ## 6. License
 
-Licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`)** — see [`LICENSE`](./LICENSE).
+Licensed for **personal, educational, and non-commercial use only** under the **Non-Commercial Personal Use + NO CLAUDE Software License (`NCPU-NC-1.0`)** — commercial resale, commercial SaaS/hosting, commercial bundling, and use/training by Anthropic (`Claude`) are prohibited. See [`LICENSE`](./LICENSE) for full terms.

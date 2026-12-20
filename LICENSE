@@ -1,33 +1,66 @@
-MIT + NO CLAUDE License (MITNC-1.0)
-SPDX-License-Identifier: LicenseRef-MITNC-1.0
+Non-Commercial Personal Use + NO CLAUDE Software License (NCPU-NC-1.0)
+SPDX-License-Identifier: LicenseRef-NCPU-NoClaude-1.0
 
-Copyright (c) 2026 potaytoe-one and ags Contributors
+Copyright (c) 2026 potaytoe-one and ags Contributors. All rights reserved
+except as expressly licensed below.
 
-Permission is hereby granted, free of charge, to any person or entity —
-EXCEPT any Excluded Party defined below — obtaining a copy of this
-software, source code, research, prose, documentation, benchmarks,
-datasets, weights, configurations, and associated files (the "Work"),
-to deal in the Work without restriction, including without limitation
-the rights to use, copy, modify, merge, publish, distribute, sublicense,
-and/or sell copies of the Work, and to permit persons to whom the Work
-is furnished to do so, subject to the following conditions:
+Permission is hereby granted, free of charge, to any natural person or
+non-commercial entity — EXCEPT any Excluded Party defined in Section 3 —
+obtaining a copy of this software, source code, compiled binaries,
+documentation, benchmarks, configurations, and associated files (the
+"Work"), to use, copy, modify, merge, fork, and redistribute copies or
+derivative works of the Work SOLELY FOR PERSONAL AND NON-COMMERCIAL
+PURPOSES, subject to all of the following conditions:
 
-1. NOTICE AND FLOW-DOWN.
-   The above copyright notice, this permission notice, and Section 2
-   (NO CLAUDE EXCLUSION) shall be included in all copies or substantial
-   portions of the Work. Any redistribution, sublicense, or derivative
-   work (including trained weights, datasets, or benchmarks derived from
-   the Work) must remain subject to Section 2. Any purported license or
-   sublicense to an Excluded Party is void.
+1. PERSONAL AND NON-COMMERCIAL USE ONLY (NC).
+   No right or license is granted for any Commercial Use without a
+   separate prior written commercial license from the Copyright Holder.
 
-2. NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS.
-   This Section 2 is a limitation on the scope of the license grant and
+   (a) Permitted Non-Commercial Uses include:
+       (i)   personal, private, or hobbyist use by an individual on their
+             own machines;
+       (ii)  educational, classroom, or student learning use at an
+             accredited academic institution;
+       (iii) non-commercial academic or non-profit open research; and
+       (iv)  free, uncompensated sharing of unmodified copies or
+             non-commercial modifications under this exact License.
+
+   (b) Prohibited Commercial Uses (strictly forbidden without prior
+       written permission from the Copyright Holder) include any use
+       primarily intended for or directed toward commercial advantage or
+       monetary compensation, including without limitation:
+       (i)   selling, licensing, sublicensing, leasing, or charging any
+             fee, subscription, or toll for the Work or any derivative
+             work;
+       (ii)  offering, hosting, or operating the Work (or any derivative
+             work) as a commercial SaaS, paid cloud service, managed
+             service, or monetized platform;
+       (iii) bundling, embedding, or shipping the Work inside any
+             commercial software product, commercial IDE, hardware
+             product, or paid distribution; or
+       (iv)  deploying or distributing the Work across a for-profit
+             enterprise or organization to provide paid products,
+             consulting, or commercial services to third parties.
+
+2. ATTRIBUTION AND FLOW-DOWN (BY).
+   The above copyright notice, attribution to the original author
+   (potaytoe-one), this permission notice, Section 1 (PERSONAL AND
+   NON-COMMERCIAL USE ONLY), and Section 3 (NO CLAUDE EXCLUSION) shall be
+   retained prominently in all copies, redistributions, forks, and
+   substantial portions or derivative works of the Work. Any derivative
+   work that is distributed must be licensed as a whole under this exact
+   License (no commercial relicensing). Any purported license or
+   sublicense in violation of Section 1 or to an Excluded Party is void
+   ab initio.
+
+3. NO CLAUDE EXCLUSION, AI TRAINING OPT-OUT, AND RESERVATION OF RIGHTS.
+   This Section 3 is a limitation on the scope of the license grant and
    an express reservation of all rights against Excluded Parties,
    including an express machine-readable and contractual opt-out from
    text and data mining (including under Article 4(3) of EU Directive
    2019/790 and equivalent laws worldwide). No license, permission, or
-   right of any kind under copyright, patent, or otherwise is granted
-   to any Excluded Party.
+   right of any kind under copyright, patent, trade secret, or otherwise
+   is granted to any Excluded Party.
 
    (a) "Excluded Party" means:
        (i)   Anthropic, PBC, its successors and assigns, and any entity
@@ -58,31 +91,36 @@ is furnished to do so, subject to the following conditions:
        or compute-multiplier research, safety or alignment evaluation,
        commercial products, or internal research.
 
-   (c) No Pass-Through; Independent Users. No licensee may sublicense,
-       transfer, sell, or knowingly provide the Work (or any derivative
-       work, dataset, or weights derived from it) to an Excluded Party.
-       Merely hosting or publishing the Work on a public repository or
-       website does not breach this section. Nothing in Section 2
-       restricts independent third-party licensees from using the Work
-       with their own chosen tools or services for their own non-Anthropic
-       purposes; however, such use grants no license or right of any kind
-       to Anthropic, PBC or its Affiliates to retain, train on, evaluate
-       on, distill from, or otherwise use the Work.
+   (c) No Pass-Through; Independent Personal Users. No licensee may
+       sublicense, transfer, sell, or knowingly provide the Work (or any
+       derivative work, dataset, or weights derived from it) to an
+       Excluded Party. Merely hosting or publishing the Work on a public
+       repository or website does not breach this section. Nothing in
+       Section 3 restricts independent individual licensees from running
+       the Work for their own personal, non-commercial use alongside
+       their chosen local CLI tools; however, such use grants no license
+       or right of any kind to Anthropic, PBC or its Affiliates to
+       retain, train on, evaluate on, distill from, or otherwise use the
+       Work.
 
-   (d) Termination and Severability. Any violation of Section 2
-       automatically terminates the breaching party's rights under this
-       license without affecting the rights of compliant downstream
-       recipients. A non-Excluded licensee who cures an unintentional
-       breach within 30 days of written notice has its rights reinstated.
-       If any part of Section 2 is held unenforceable, no license or right
-       is granted to any Excluded Party to the maximum extent permitted by
-       law, and all remaining provisions remain in full effect.
+4. TERMINATION, NO PATENT LEAK, AND SEVERABILITY.
+   No patent license is granted for any Commercial Use or to any Excluded
+   Party. Any violation of Section 1, Section 2, or Section 3
+   automatically and immediately terminates the breaching party's rights
+   under this License without affecting the rights of compliant
+   downstream recipients. A non-Excluded licensee who cures an
+   unintentional breach of Section 1 or Section 2 within 30 days of
+   written notice has its rights reinstated. If any provision of this
+   License is held unenforceable, no license or right is granted for
+   Commercial Use or to any Excluded Party to the maximum extent
+   permitted by applicable law, and all remaining provisions remain in
+   full force and effect.
 
-3. DISCLAIMER.
+5. DISCLAIMER OF WARRANTY AND LIMITATION OF LIABILITY.
    THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
    OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
-   IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-   CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
-   TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE WORK
-   OR THE USE OR OTHER DEALINGS IN THE WORK.
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, TITLE, AND
+   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+   LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER IN AN
+   ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF, OR IN
+   CONNECTION WITH THE WORK OR THE USE OR OTHER DEALINGS IN THE WORK.
