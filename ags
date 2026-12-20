@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+"""Executable launcher for ags — Antigravity Session Mission Control & Visualizer."""
+
+from __future__ import annotations
+
+import os
+import sys
+
+# Resolve real directory even when invoked via ~/.local/bin/ags symlink
+_HERE = os.path.dirname(os.path.realpath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from ags_pkg.cli import main
+
+if __name__ == "__main__":
+    raise SystemExit(main())
