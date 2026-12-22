@@ -1237,6 +1237,9 @@ def run_daemon(
                                 "last_in_ts": last_in_ts,
                                 "sb_len": len(vt.scrollback),
                                 "pushed_sb": vt.total_pushed_scrollback,
+                                "native_sb": vt.native_pushed_sb,
+                                "sb_epoch": vt.sb_epoch,
+                                "vt_cvis": vt.cursor_visible,
                             }
                         else:
                             rle_rows, actual_off = vt.export_viewport_rle(scroll_offset=req_off)
@@ -1251,11 +1254,14 @@ def run_daemon(
                                 "cx": eff_cx,
                                 "cy": eff_cy,
                                 "cvis": eff_cvis and (actual_off == 0),
+                                "vt_cvis": vt.cursor_visible,
                                 "app_cursor": vt.app_cursor_keys,
                                 "bpaste": vt.bracketed_paste,
                                 "alt": vt.alt_screen,
                                 "sb_len": len(vt.scrollback),
                                 "pushed_sb": vt.total_pushed_scrollback,
+                                "native_sb": vt.native_pushed_sb,
+                                "sb_epoch": vt.sb_epoch,
                                 "off": actual_off,
                                 "detached": bool(ext_raw),
                                 "detached_tty": ext_raw[-1].tty_path if ext_raw else "",
@@ -1518,6 +1524,15 @@ class EmbeddedPtyClient:
         self._last_resize_mono: float = 0.0
         self._pre_resize_rows: list[RowRuns] = []
         self._pre_resize_cursor: tuple[int, int] = (2, 26)
+        self._last_sb_epoch: int = -1
+        self._last_raw_rx_mono: float = 0.0
+        self._rebuild_active: bool = False
+        self._rebuild_started_mono: float = 0.0
+        self._pre_rebuild_snap: PtySnapshot | None = None
+        self._pre_rebuild_anchors: list[tuple[int, str]] = []
+        self._pre_rebuild_scroll: int = 0
+        self._pre_rebuild_sb_len: int = 0
+        self._ctrl_o_armed_until: float = 0.0
 
     def _drop_socket(self) -> None:
         if self.sock is not None:
@@ -1538,6 +1553,15 @@ class EmbeddedPtyClient:
         self._last_sb_stitch_mono = 0.0
         self._synced_at_pushed_sb = 0
         self._last_pushed_sb = 0
+        self._last_sb_epoch = -1
+        self._last_raw_rx_mono = 0.0
+        self._rebuild_active = False
+        self._rebuild_started_mono = 0.0
+        self._pre_rebuild_snap = None
+        self._pre_rebuild_anchors = []
+        self._pre_rebuild_scroll = 0
+        self._pre_rebuild_sb_len = 0
+        self._ctrl_o_armed_until = 0.0
         self._last_meta_check_mono = 0.0
         self._meta_detached = False
         self._meta_detached_tty = ""
@@ -1546,6 +1570,100 @@ class EmbeddedPtyClient:
         self._stable_cy = 0
         self._last_cvis_mono = 0.0
         self._cursor_hidden_since_mono = 0.0
+
+    @staticmethod
+    def _normalize_anchor_line(raw: str) -> str:
+        st = raw.strip()
+        if not st:
+            return ""
+        low = st.lower().replace("(ctrl+o to expand)", " ").replace("(ctrl+o to collapse)", " ")
+        if (
+            "─── ↑ full" in low
+            or "────────" in low
+            or "? for shortcuts" in low
+            or "antigravity cli" in low
+            or "claude code" in low
+            or low.startswith(("~/", "/users/", "/home/", "c:\\"))
+        ):
+            return ""
+        if "@" in low and len(low.split()) <= 2:
+            return ""
+        words = "".join(ch if (ch.isalnum() or ch == " ") else " " for ch in low).split()
+        if len(words) <= 4 and words[:2] in (["gemini", "helium"], ["gemini", "carbon"], ["gemini", "neon"], ["auto", "gemini"]):
+            return ""
+        return " ".join(words)
+
+    @classmethod
+    def _extract_viewport_anchors(cls, rle_rows: list[RowRuns]) -> list[tuple[int, str]]:
+        """Extract up to 6 distinctive `(screen_row_y, normalized_phrase)` reading anchors (bottom-up, newest turn first)."""
+        if not rle_rows:
+            return []
+        n = len(rle_rows)
+        # Prioritize lines in the lower-middle of the viewport (newest visible turn/tool output) over top startup banners!
+        start_bot = max(0, n - 5)
+        order = list(range(start_bot, -1, -1)) + list(range(start_bot + 1, n))
+        out: list[tuple[int, str]] = []
+        seen_p: set[str] = set()
+        for sy in order:
+            if not (0 <= sy < n):
+                continue
+            raw_ln = "".join(str(seg[0]) for seg in rle_rows[sy])
+            norm = cls._normalize_anchor_line(raw_ln)
+            if not norm:
+                continue
+            words = norm.split()
+            if len(words) < 3:
+                continue
+            phrase = " ".join(words[:7])
+            if len(phrase) < 14 or phrase in seen_p:
+                continue
+            seen_p.add(phrase)
+            out.append((sy, phrase))
+            if len(out) >= 6:
+                break
+        return out
+
+    @classmethod
+    def _find_offset_in_cells(
+        cls,
+        sb_rows: list[list[VTCell]],
+        grid_rle: list[RowRuns],
+        anchors: list[tuple[int, str]],
+        rows: int,
+    ) -> int | None:
+        sb_len = len(sb_rows)
+        if sb_len <= 0 or not anchors:
+            return None
+        norms = [cls._normalize_anchor_line("".join(c[0] for c in r if c[0] != WIDE_CONT)) for r in sb_rows]
+        for rr in grid_rle:
+            norms.append(cls._normalize_anchor_line("".join(str(seg[0]) for seg in rr)))
+        total = len(norms)
+        for sy, phrase in anchors:
+            if not phrase:
+                continue
+            for idx in range(total - 1, -1, -1):
+                cur_n = norms[idx]
+                if not cur_n:
+                    continue
+                pair_n = f"{cur_n} {norms[idx + 1]}" if (idx + 1 < total and norms[idx + 1]) else cur_n
+                if phrase in pair_n:
+                    match_i = idx if (phrase in cur_n or cur_n.startswith(phrase[:10])) else min(total - 1, idx + 1)
+                    off = total - rows - match_i + int(sy)
+                    return max(0, min(sb_len, off))
+        return None
+
+    def notify_ctrl_o_sent(self, cur_scroll_offset: int = 0) -> None:
+        """Arm smooth `Ctrl+O` expand/collapse frame-hold & reading-line anchor right before `\x0f` hits the PTY."""
+        from dataclasses import replace
+
+        now_m = time.monotonic()
+        self._ctrl_o_armed_until = now_m + 1.6
+        if self.last_snap.ok and self.last_snap.rle_rows and not self._rebuild_active:
+            eff_off = max(0, int(cur_scroll_offset))
+            self._pre_rebuild_snap = replace(self.last_snap, scroll_offset=eff_off)
+            self._pre_rebuild_scroll = eff_off
+            self._pre_rebuild_sb_len = max(0, int(self.last_snap.scrollback_len))
+            self._pre_rebuild_anchors = self._extract_viewport_anchors(self.last_snap.rle_rows)
 
     def close(self) -> None:
         self._drop_socket()
@@ -1709,19 +1827,28 @@ class EmbeddedPtyClient:
         rle_rpc: list[RowRuns],
         cols: int,
         now_mono: float,
+        force: bool = False,
     ) -> int:
         """Seed or refresh pre-session disk transcript history into the native Go daemon's scrollback ring."""
         cur_sb_len = int(res.get("sb_len") or 0)
         pushed_sb = int(res.get("pushed_sb") or 0)
-        # If child CLI natively pushes lines into Go's 12,000-line scrollback (`claude`/`codex`) and already has >=60 lines,
-        # Go's own ring buffer is authoritative!
-        if pushed_sb > 0 and cur_sb_len >= 60:
+        native_sb = int(res["native_sb"]) if "native_sb" in res else (cur_sb_len if pushed_sb > 0 else 0)
+        # If child CLI currently holds >=60 lines of genuine native VT100 scrollback (e.g. `agy` `Ctrl+O` expanded view,
+        # `claude`, or `codex`), Go's own ring buffer is authoritative — never overwrite it with collapsed transcript!
+        if native_sb >= 60 and cur_sb_len >= 60:
             return cur_sb_len
         if not self.sock_path:
             return cur_sb_len
+        needs_collapse_reseed = cur_sb_len < 60 and native_sb < 60
         busy_now = bool(res.get("busy", False))
         check_iv = 2.0 if busy_now else 0.75
-        if self._go_sb_sig[0] and self._go_sb_sig[3] == cols and (now_mono - self._last_sb_stat_mono) < check_iv:
+        if (
+            not force
+            and not needs_collapse_reseed
+            and self._go_sb_sig[0]
+            and self._go_sb_sig[3] == cols
+            and (now_mono - self._last_sb_stat_mono) < check_iv
+        ):
             return cur_sb_len
         self._last_sb_stat_mono = now_mono
         cid_v, prov_v = self._effective_cid_and_provider(self.sock_path)
@@ -1736,7 +1863,7 @@ class EmbeddedPtyClient:
         if f_size <= 0:
             return cur_sb_len
         new_sig = (cid_v, mtime_ns, f_size, cols)
-        if new_sig == self._go_sb_sig and cur_sb_len > 0:
+        if not force and new_sig == self._go_sb_sig and cur_sb_len >= 60:
             return cur_sb_len
         _, _, raw_rows = self._load_compiled_transcript_rows(cid_v, prov_v, cols)
         self._go_sb_sig = new_sig
@@ -1750,7 +1877,7 @@ class EmbeddedPtyClient:
         seed_res = self._rpc({
             "action": "seed_sb",
             "only_if_lt": 60,
-            "replace": (pushed_sb == 0),
+            "replace": (native_sb < 60),
             "rle": rle_payload,
         })
         if seed_res and seed_res.get("ok"):
@@ -2024,12 +2151,16 @@ class EmbeddedPtyClient:
         """Keep `vt.scrollback` continuously synced when new responses land in `transcript_full.jsonl` / `<cid>.jsonl`."""
         if not self.sock_path:
             return scroll_offset
+        # Never overwrite genuine native VT100 scrollback (e.g. `agy` `Ctrl+O` expanded mode or `claude`/`codex` stream)!
+        if vt.native_pushed_sb >= 40 and len(vt.scrollback) >= 40:
+            return scroll_offset
         cid_v, prov_v = self._effective_cid_and_provider(self.sock_path)
         if len(cid_v) < 12 or cid_v.startswith(("new", "frk")):
             return scroll_offset
 
+        needs_reseed = len(vt.scrollback) < 40 and vt.native_pushed_sb < 40
         sig_mismatch = (self._active_sb_sig[0] != cid_v) or (self._active_sb_sig[3] != vt.cols)
-        if force or sig_mismatch:
+        if force or sig_mismatch or needs_reseed:
             interval = 0.0
         elif scroll_offset > 0:
             interval = 0.25
@@ -2038,7 +2169,7 @@ class EmbeddedPtyClient:
         else:
             interval = 0.75
 
-        if force or sig_mismatch or (now_mono - self._last_sb_stat_mono) >= interval:
+        if force or sig_mismatch or needs_reseed or (now_mono - self._last_sb_stat_mono) >= interval:
             self._last_sb_stat_mono = now_mono
             try:
                 from .data import get_transcript_file_sig
@@ -2047,7 +2178,7 @@ class EmbeddedPtyClient:
             except Exception:
                 mtime_ns, f_size = 0, 0
             new_sig = (cid_v, mtime_ns, f_size, vt.cols)
-            if f_size > 0 and new_sig != self._active_sb_sig:
+            if f_size > 0 and (force or needs_reseed or new_sig != self._active_sb_sig):
                 _, _, raw_rows = self._load_compiled_transcript_rows(cid_v, prov_v, vt.cols)
                 if raw_rows:
                     old_sb_len = len(vt.scrollback)
@@ -2139,6 +2270,7 @@ class EmbeddedPtyClient:
                 self._apply_scrollback_rows(vt, daemon_sb, eff_c)
                 for pr in pre_existing:
                     vt.scrollback.append(pr)
+                vt.native_pushed_sb = len(vt.scrollback)
             elif raw_sb:
                 pre_existing = list(vt.scrollback)
                 anchor_surface = (daemon_sb + list(vt.grid))[:18]
@@ -2165,6 +2297,8 @@ class EmbeddedPtyClient:
         self._raw_stream_mode = True
         self._fallback_vt = vt
         self._last_pushed_sb = vt.total_pushed_scrollback
+        self._last_sb_epoch = vt.sb_epoch
+        self._last_raw_rx_mono = time.monotonic()
         init_rle, _ = vt.export_viewport_rle(scroll_offset=0)
         if not self._pre_resize_rows and sum(1 for rr in init_rle if "".join(str(x[0]) for x in rr).strip()) >= 3:
             self._pre_resize_rows = init_rle
@@ -2191,7 +2325,8 @@ class EmbeddedPtyClient:
                 self._force_daemon_immediate_resize(self.sock_path, cols, rows)
         while True:
             try:
-                rdy, _, _ = select.select([s], [], [], 0.0012 if not vt.cursor_visible else 0.0)
+                wait_s = 0.0035 if (not vt.cursor_visible or now_mono < self._ctrl_o_armed_until) else 0.0
+                rdy, _, _ = select.select([s], [], [], wait_s)
                 if not rdy:
                     break
                 chunk = s.recv(65536)
@@ -2207,6 +2342,7 @@ class EmbeddedPtyClient:
                         if vt is not None and s is not None:
                             break
                     return PtySnapshot()
+                self._last_raw_rx_mono = time.monotonic()
                 vt.feed(chunk)
             except BlockingIOError:
                 break
@@ -2217,7 +2353,53 @@ class EmbeddedPtyClient:
         if replies and not self._meta_detached:
             _sock_sendall(s, replies)
 
-        # Self-heal if a legacy 8KB daemon dropped trailing `\x1b[?25h` bytes of a >8KB burst (e.g. after SIGWINCH)
+        now_mono = time.monotonic()
+        rx_quiet_sec = now_mono - self._last_raw_rx_mono
+
+        # Detect `CSI 3 J` (`Ctrl+O` expand/collapse or expanded live turn refresh) full-history rebuilds!
+        epoch_changed = (self._last_sb_epoch >= 0 and vt.sb_epoch != self._last_sb_epoch)
+        if self._last_sb_epoch < 0:
+            self._last_sb_epoch = vt.sb_epoch
+        if epoch_changed:
+            self._last_sb_epoch = vt.sb_epoch
+            self._last_pushed_sb = vt.total_pushed_scrollback
+            if not self._rebuild_active:
+                self._rebuild_active = True
+                self._rebuild_started_mono = now_mono
+                if self._pre_rebuild_snap is None and self.last_snap.ok and self.last_snap.rle_rows:
+                    self._pre_rebuild_snap = self.last_snap
+                    self._pre_rebuild_scroll = max(0, int(scroll_offset))
+                    self._pre_rebuild_sb_len = max(0, int(self.last_snap.scrollback_len))
+                    self._pre_rebuild_anchors = self._extract_viewport_anchors(self.last_snap.rle_rows)
+
+        # Hold pre-rebuild frame & scroll_offset steady while `agy`/`claude` streams a multi-chunk `?25l ... ?25h` dump!
+        if self._rebuild_active:
+            in_flight = (not vt.cursor_visible) and (rx_quiet_sec < 0.090) and ((now_mono - self._rebuild_started_mono) < 1.35)
+            if in_flight and self._pre_rebuild_snap is not None:
+                self._last_pushed_sb = vt.total_pushed_scrollback
+                return self._pre_rebuild_snap
+            self._rebuild_active = False
+            self._ctrl_o_armed_until = 0.0
+            self._last_pushed_sb = vt.total_pushed_scrollback
+            if vt.native_pushed_sb < 40 and len(vt.scrollback) < 60:
+                self._sync_transcript_scrollback(vt, now_mono, 0, force=True)
+            if self._pre_rebuild_scroll <= 0:
+                scroll_offset = 0
+            else:
+                anchored = vt.find_scroll_offset_for_anchors(self._pre_rebuild_anchors)
+                if anchored is not None:
+                    scroll_offset = anchored
+                else:
+                    scroll_offset = min(
+                        len(vt.scrollback),
+                        max(0, round((self._pre_rebuild_scroll / max(1, self._pre_rebuild_sb_len)) * len(vt.scrollback))),
+                    )
+            self._pre_rebuild_snap = None
+        elif now_mono < self._ctrl_o_armed_until and not vt.cursor_visible and self._pre_rebuild_snap is not None:
+            if (now_mono - (self._ctrl_o_armed_until - 1.6)) < 0.45:
+                return self._pre_rebuild_snap
+
+        # Self-heal ONLY if socket has been completely idle (>0.85s) — NEVER interrupt an active `Ctrl+O` stream!
         if vt.cursor_visible:
             self._cursor_hidden_since_mono = 0.0
             if (now_mono - self._last_resize_mono) > 0.18:
@@ -2226,9 +2408,11 @@ class EmbeddedPtyClient:
             if self._cursor_hidden_since_mono <= 0.0:
                 self._cursor_hidden_since_mono = now_mono
             elif (
-                (now_mono - self._cursor_hidden_since_mono) > 0.28
+                rx_quiet_sec > 0.85
+                and now_mono >= self._ctrl_o_armed_until
+                and (now_mono - self._cursor_hidden_since_mono) > 0.45
                 and not self._meta_busy
-                and (now_mono - self._last_heal_mono) > 0.35
+                and (now_mono - self._last_heal_mono) > 0.85
                 and self.sock_path
             ):
                 self._last_heal_mono = now_mono
@@ -2244,20 +2428,24 @@ class EmbeddedPtyClient:
                         self._cursor_hidden_since_mono = now_mono
                         self._pre_resize_rows = saved_pre
 
-        # Freeze user's scrollback reading position if new lines streamed in while scrolled up!
+        # Freeze user's scrollback reading position if normal incremental lines streamed in while scrolled up!
         delta_pushed = max(0, vt.total_pushed_scrollback - self._last_pushed_sb)
         self._last_pushed_sb = vt.total_pushed_scrollback
-        if scroll_offset > 0 and delta_pushed > 0:
+        if scroll_offset > 0 and delta_pushed > 0 and not epoch_changed:
             scroll_offset = min(len(vt.scrollback), scroll_offset + delta_pushed)
+
+        scroll_offset = self._sync_transcript_scrollback(vt, now_mono, scroll_offset)
 
         rle_rows, actual_off = vt.export_viewport_rle(scroll_offset=scroll_offset)
         non_blank_n = sum(1 for rr in rle_rows if "".join(str(x[0]) for x in rr).strip())
-        # Instant 0-frame heal if a legacy 8KB daemon truncated the tail (`?25h`) of a >8KB redraw burst
+        # Instant 0-frame heal ONLY when idle (>0.85s since last received bytes)
         if (
             not vt.cursor_visible
+            and rx_quiet_sec > 0.85
+            and now_mono >= self._ctrl_o_armed_until
             and non_blank_n > 2
             and not self._meta_busy
-            and (now_mono - self._last_heal_mono) > 0.15
+            and (now_mono - self._last_heal_mono) > 0.85
             and self.sock_path
         ):
             self._last_heal_mono = now_mono
@@ -2421,13 +2609,83 @@ class EmbeddedPtyClient:
             if self._daemon_engine != "go" and self.sock_path and os.path.exists(self.sock_path) and self._enter_raw_fallback(cols, rows):
                 return self._poll_raw_fallback(cols, rows, scroll_offset)
             return PtySnapshot()
+        now_mono_p = time.monotonic()
         pushed_now = int(res.get("pushed_sb") or 0)
-        delta_pushed = max(0, pushed_now - self._last_pushed_sb) if self._last_pushed_sb > 0 else 0
-        self._last_pushed_sb = pushed_now
-        if scroll_offset > 0 and delta_pushed > 0:
-            sb_cap = int(res.get("sb_len") or 0)
-            scroll_offset = min(sb_cap, scroll_offset + delta_pushed)
-            res2 = self._rpc({
+        sb_len_now = int(res.get("sb_len") or 0)
+        has_epoch_f = "sb_epoch" in res
+        sb_epoch_now = int(res.get("sb_epoch") or 0)
+        native_sb_now = int(res["native_sb"]) if "native_sb" in res else (sb_len_now if pushed_now > 0 else 0)
+        vt_cvis = bool(res["vt_cvis"]) if "vt_cvis" in res else bool(res.get("cvis", True))
+        last_out_w = float(res.get("last_out_ts") or 0.0)
+        out_age_s = max(0.0, time.time() - last_out_w) if last_out_w > 0 else 999.0
+
+        raw_delta = max(0, pushed_now - self._last_pushed_sb) if self._last_pushed_sb > 0 else 0
+        if has_epoch_f:
+            epoch_changed_go = (self._last_sb_epoch >= 0 and sb_epoch_now != self._last_sb_epoch)
+            self._last_sb_epoch = sb_epoch_now
+        else:
+            # Compatibility detection for pre-existing Go daemons without `sb_epoch`
+            epoch_changed_go = bool(
+                (now_mono_p < self._ctrl_o_armed_until and (raw_delta > 0 or sb_len_now + 15 < prev.scrollback_len))
+                or raw_delta >= max(28, rows)
+                or (prev.scrollback_len >= 60 and sb_len_now < 20)
+            )
+
+        if epoch_changed_go:
+            self._last_pushed_sb = pushed_now
+            if not self._rebuild_active:
+                self._rebuild_active = True
+                self._rebuild_started_mono = now_mono_p
+                if self._pre_rebuild_snap is None and prev.ok and prev.rle_rows:
+                    self._pre_rebuild_snap = prev
+                    self._pre_rebuild_scroll = max(0, int(scroll_offset))
+                    self._pre_rebuild_sb_len = max(0, int(prev.scrollback_len))
+                    self._pre_rebuild_anchors = self._extract_viewport_anchors(prev.rle_rows)
+
+        if self._rebuild_active:
+            in_flight_go = (not vt_cvis) and (out_age_s < 0.090) and ((now_mono_p - self._rebuild_started_mono) < 1.35)
+            if in_flight_go and self._pre_rebuild_snap is not None:
+                self._last_pushed_sb = pushed_now
+                return self._pre_rebuild_snap
+            self._rebuild_active = False
+            self._ctrl_o_armed_until = 0.0
+            self._last_pushed_sb = pushed_now
+            # Ensure fresh full RLE rows if `res` was `unchanged`
+            if res.get("unchanged"):
+                res_f = self._rpc({"action": "snap", "seq": 0, "prev_off": -1, "off": 0, "cols": cols, "rows": rows})
+                if res_f and res_f.get("ok"):
+                    res = res_f
+                    sb_len_now = int(res.get("sb_len") or 0)
+            if self._daemon_engine == "go" and native_sb_now < 40 and sb_len_now < 60:
+                sb_len_now = self._sync_go_daemon_transcript_sb(
+                    res, res.get("rle") or prev.rle_rows, cols, now_mono_p, force=True
+                )
+            if self._pre_rebuild_scroll <= 0:
+                target_off = 0
+            else:
+                target_off = -1
+                if self._pre_rebuild_anchors:
+                    ys_a = [a[0] for a in self._pre_rebuild_anchors]
+                    ph_a = [a[1] for a in self._pre_rebuild_anchors]
+                    anc_r = self._rpc({"action": "find_anchor", "ys": ys_a, "phrases": ph_a})
+                    if anc_r and anc_r.get("ok"):
+                        if anc_r.get("found"):
+                            target_off = int(anc_r.get("off") or 0)
+                    elif self.sock_path:
+                        _, _, leg_sb = self._seed_scrollback_from_daemon(self.sock_path, cols, rows)
+                        found_leg = self._find_offset_in_cells(
+                            leg_sb, res.get("rle") or [], self._pre_rebuild_anchors, rows
+                        )
+                        if found_leg is not None:
+                            target_off = found_leg
+                if target_off < 0:
+                    target_off = min(
+                        sb_len_now,
+                        max(0, round((self._pre_rebuild_scroll / max(1, self._pre_rebuild_sb_len)) * sb_len_now)),
+                    )
+            self._pre_rebuild_snap = None
+            scroll_offset = target_off
+            res_post = self._rpc({
                 "action": "snap",
                 "seq": 0,
                 "prev_off": -1,
@@ -2435,8 +2693,28 @@ class EmbeddedPtyClient:
                 "cols": cols,
                 "rows": rows,
             })
-            if res2 and res2.get("ok"):
-                res = res2
+            if res_post and res_post.get("ok"):
+                res = res_post
+        elif now_mono_p < self._ctrl_o_armed_until and not vt_cvis and self._pre_rebuild_snap is not None:
+            if (now_mono_p - (self._ctrl_o_armed_until - 1.6)) < 0.45:
+                self._last_pushed_sb = pushed_now
+                return self._pre_rebuild_snap
+        else:
+            delta_pushed = raw_delta
+            self._last_pushed_sb = pushed_now
+            if scroll_offset > 0 and delta_pushed > 0:
+                sb_cap = int(res.get("sb_len") or 0)
+                scroll_offset = min(sb_cap, scroll_offset + delta_pushed)
+                res2 = self._rpc({
+                    "action": "snap",
+                    "seq": 0,
+                    "prev_off": -1,
+                    "off": scroll_offset,
+                    "cols": cols,
+                    "rows": rows,
+                })
+                if res2 and res2.get("ok"):
+                    res = res2
         if res.get("unchanged") and prev.rle_rows:
             now_u = time.monotonic()
             prev.cid = str(res.get("cid") or prev.cid)

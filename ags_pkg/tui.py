@@ -440,8 +440,10 @@ def _pty_snap_has_overlay_or_dialog(snap: Any) -> bool:
         return False
     if getattr(snap, "alt_screen", False):
         return True
-    # `agy` hides the text cursor (`?25l` -> cursor_visible == False) whenever `/usage`, `/agents`, `/model`, etc. is open!
-    if not getattr(snap, "cursor_visible", True):
+    # `agy` hides the text cursor (`?25l` -> cursor_visible == False) whenever `/usage`, `/agents`, `/model`, etc. is open
+    # at the live bottom (`scroll_offset == 0`). When `scroll_offset > 0`, `cursor_visible` is False only because the user
+    # is scrolled up reading history — NOT because a modal overlay is open!
+    if not getattr(snap, "cursor_visible", True) and int(getattr(snap, "scroll_offset", 0) or 0) == 0:
         return True
     rle_rows = getattr(snap, "rle_rows", None) or []
     if not rle_rows:
@@ -3647,6 +3649,8 @@ def run_tui(initial_view: str = "grid") -> int:
                                         bracketed_paste=bool(vs.pty_snap.bracketed_paste),
                                     )
                                     if raw_k:
+                                        if k == "CTRL_O":
+                                            pty_client.notify_ctrl_o_sent(vs.stage_scroll)
                                         pty_client.send_input(raw_k)
                                         is_typing_key = False
                                         if k in ("ENTER", "CTRL_C", "CTRL_U"):

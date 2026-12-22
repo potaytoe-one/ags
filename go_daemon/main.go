@@ -680,6 +680,26 @@ func (d *daemonServer) handleConn(conn net.Conn) {
 			out, _ := json.Marshal(map[string]any{"ok": true, "kicked_ttys": kicked})
 			_, _ = conn.Write(append(out, '\n'))
 
+		case "find_anchor":
+			rawYs, _ := req["ys"].([]any)
+			rawPhrases, _ := req["phrases"].([]any)
+			n := minInt(len(rawYs), len(rawPhrases))
+			ys := make([]int, 0, n)
+			phrases := make([]string, 0, n)
+			for i := 0; i < n; i++ {
+				p, _ := rawPhrases[i].(string)
+				if p != "" {
+					ys = append(ys, jsonInt(rawYs[i], 4))
+					phrases = append(phrases, p)
+				}
+			}
+			d.mu.Lock()
+			off, found := d.vt.FindScrollOffsetForAnchors(ys, phrases)
+			sbLen := d.vt.ScrollbackLen()
+			d.mu.Unlock()
+			out, _ := json.Marshal(map[string]any{"ok": true, "found": found, "off": off, "sb_len": sbLen})
+			_, _ = conn.Write(append(out, '\n'))
+
 		case "snap":
 			reqC := jsonInt(req["cols"], 0)
 			reqR := jsonInt(req["rows"], 0)
@@ -688,12 +708,25 @@ func (d *daemonServer) handleConn(conn net.Conn) {
 			prevOff := jsonInt(req["prev_off"], -1)
 
 			d.mu.Lock()
-			// If a `?25l ... ?25h` atomic BubbleTea/Ink frame write is literally mid-flight (<4ms old),
-			// yield 1.2ms without holding `d.mu` so `ptyReadLoop` drains the rest of the frame first!
-			if !d.vt.CursorVisible && (nowSec()-d.lastOutTs) < 0.004 {
-				d.mu.Unlock()
-				time.Sleep(1200 * time.Microsecond)
-				d.mu.Lock()
+			// If a `?25l ... ?25h` frame or a `CSI 3 J` (`Ctrl+O` expand/collapse) full-history dump is
+			// actively streaming right now, yield briefly (up to ~64ms for `CSI 3J` dumps, 1.5ms normal)
+			// without holding `d.mu` so `ptyReadLoop` drains the burst cleanly before sampling!
+			if !d.vt.CursorVisible {
+				recentClear := !d.vt.LastClearAt.IsZero() && time.Since(d.vt.LastClearAt) < 900*time.Millisecond
+				if recentClear && (nowSec()-d.lastOutTs) < 0.030 {
+					for waitStep := 0; waitStep < 16; waitStep++ {
+						if d.vt.CursorVisible || (nowSec()-d.lastOutTs) >= 0.030 {
+							break
+						}
+						d.mu.Unlock()
+						time.Sleep(4 * time.Millisecond)
+						d.mu.Lock()
+					}
+				} else if (nowSec() - d.lastOutTs) < 0.004 {
+					d.mu.Unlock()
+					time.Sleep(1200 * time.Microsecond)
+					d.mu.Lock()
+				}
 			}
 			ext := d.externalRawClientsLocked()
 			if len(ext) == 0 && reqC >= 16 && reqR >= 5 {
@@ -723,6 +756,9 @@ func (d *daemonServer) handleConn(conn net.Conn) {
 					"last_in_ts":   d.lastInTs,
 					"sb_len":       d.vt.ScrollbackLen(),
 					"pushed_sb":    d.vt.TotalPushedScrollback,
+					"native_sb":    d.vt.NativePushedSB,
+					"sb_epoch":     d.vt.SBEpoch,
+					"vt_cvis":      d.vt.CursorVisible,
 				}
 			} else {
 				rleRows, actualOff := d.vt.ExportViewportRLE(reqOff)
@@ -738,11 +774,14 @@ func (d *daemonServer) handleConn(conn net.Conn) {
 					"cx":           effCX,
 					"cy":           effCY,
 					"cvis":         effCVis && (actualOff == 0),
+					"vt_cvis":      d.vt.CursorVisible,
 					"app_cursor":   d.vt.AppCursorKeys,
 					"bpaste":       d.vt.BracketedPaste,
 					"alt":          d.vt.AltScreen,
 					"sb_len":       d.vt.ScrollbackLen(),
 					"pushed_sb":    d.vt.TotalPushedScrollback,
+					"native_sb":    d.vt.NativePushedSB,
+					"sb_epoch":     d.vt.SBEpoch,
 					"off":          actualOff,
 					"detached":     len(ext) > 0,
 					"detached_tty": detTTY,

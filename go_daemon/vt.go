@@ -90,6 +90,9 @@ type VTScreen struct {
 	scrollback            [][]sbRun
 	sbHead                int // ring buffer head index when len == ScrollbackLimit
 	TotalPushedScrollback int
+	NativePushedSB        int
+	SBEpoch               int
+	LastClearAt           time.Time
 
 	Grid             [][]VTCell
 	savedPrimaryGrid [][]VTCell
@@ -329,6 +332,7 @@ func (vt *VTScreen) pushScrollback(row []VTCell) {
 		vt.sbHead = (vt.sbHead + 1) % vt.ScrollbackLimit
 	}
 	vt.TotalPushedScrollback++
+	vt.NativePushedSB++
 }
 
 func (vt *VTScreen) popScrollbackTail() ([]VTCell, bool) {
@@ -352,6 +356,9 @@ func (vt *VTScreen) popScrollbackTail() ([]VTCell, bool) {
 func (vt *VTScreen) clearScrollback() {
 	vt.scrollback = vt.scrollback[:0]
 	vt.sbHead = 0
+	vt.NativePushedSB = 0
+	vt.SBEpoch++
+	vt.LastClearAt = time.Now()
 }
 
 // PrependRLEHistoryRows prepends (or replaces when replaceAll=true) transcript RLE rows
@@ -941,6 +948,7 @@ func (vt *VTScreen) restoreCursor() {
 func (vt *VTScreen) fullReset() {
 	vt.AltScreen = false
 	vt.savedPrimaryGrid = nil
+	vt.clearScrollback()
 	vt.Grid = makeGrid(vt.Cols, vt.Rows)
 	vt.CX = 0
 	vt.CY = 0
@@ -1577,6 +1585,84 @@ func (vt *VTScreen) HasPrompt(provider string) bool {
 		}
 	}
 	return false
+}
+
+func normalizeAnchorText(raw string) string {
+	low := strings.ToLower(raw)
+	low = strings.ReplaceAll(low, "(ctrl+o to expand)", " ")
+	low = strings.ReplaceAll(low, "(ctrl+o to collapse)", " ")
+	if strings.Contains(low, "─── ↑ full") || strings.Contains(low, "────────") || strings.Contains(low, "? for shortcuts") {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(low))
+	inSpace := true
+	for _, r := range low {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || (r >= 0xC0 && r <= 0x024F) {
+			b.WriteRune(r)
+			inSpace = false
+		} else if !inSpace {
+			b.WriteByte(' ')
+			inSpace = true
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// FindScrollOffsetForAnchors scans `scrollback + Grid` newest-first for `(screenY, phrase)` pairs
+// and returns `(scrollOffset, true)` keeping the matched line anchored at `screenY`.
+func (vt *VTScreen) FindScrollOffsetForAnchors(screenYs []int, phrases []string) (int, bool) {
+	sbLen := vt.ScrollbackLen()
+	if sbLen <= 0 || len(phrases) == 0 || len(screenYs) != len(phrases) {
+		return 0, false
+	}
+	total := sbLen + len(vt.Grid)
+	norms := make([]string, total)
+	for i := 0; i < sbLen; i++ {
+		runs := vt.getScrollbackAt(i)
+		if len(runs) == 0 {
+			continue
+		}
+		var sb strings.Builder
+		for _, r := range runs {
+			sb.WriteString(r.Text)
+		}
+		norms[i] = normalizeAnchorText(sb.String())
+	}
+	for gy, row := range vt.Grid {
+		norms[sbLen+gy] = normalizeAnchorText(rowPlainText(row))
+	}
+
+	for ai, phrase := range phrases {
+		if phrase == "" {
+			continue
+		}
+		sy := screenYs[ai]
+		head10 := phrase
+		if len(head10) > 10 {
+			head10 = head10[:10]
+		}
+		for idx := total - 1; idx >= 0; idx-- {
+			curN := norms[idx]
+			if curN == "" {
+				continue
+			}
+			pairN := curN
+			if idx+1 < total && norms[idx+1] != "" {
+				pairN = curN + " " + norms[idx+1]
+			}
+			if strings.Contains(pairN, phrase) {
+				matchIdx := idx
+				if !strings.Contains(curN, phrase) && !strings.HasPrefix(curN, head10) && idx+1 < total {
+					matchIdx = idx + 1
+				}
+				off := total - vt.Rows - matchIdx + sy
+				off = maxInt(0, minInt(sbLen, off))
+				return off, true
+			}
+		}
+	}
+	return 0, false
 }
 
 // ExportViewportRLE returns `[][][4]any` matching `[[text, fg, bg, flag], ...]` per row.

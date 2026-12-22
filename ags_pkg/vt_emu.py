@@ -85,6 +85,8 @@ class VTScreen:
         self.scrollback_limit = scrollback_limit
         self.scrollback: deque[list[VTCell]] = deque(maxlen=scrollback_limit)
         self.total_pushed_scrollback: int = 0
+        self.native_pushed_sb: int = 0
+        self.sb_epoch: int = 0
 
         self.grid: list[list[VTCell]] = self._make_grid(self.cols, self.rows)
         self._saved_primary_grid: list[list[VTCell]] | None = None
@@ -503,6 +505,7 @@ class VTScreen:
             if save_history and not self.alt_screen and top == 0:
                 self.scrollback.append(popped)
                 self.total_pushed_scrollback += 1
+                self.native_pushed_sb += 1
             self.grid.insert(bot, [blank for _ in range(self.cols)])
 
     def _scroll_region_down(self, top: int, bot: int, count: int = 1) -> None:
@@ -558,6 +561,9 @@ class VTScreen:
     def _full_reset(self) -> None:
         self.alt_screen = False
         self._saved_primary_grid = None
+        self.scrollback.clear()
+        self.native_pushed_sb = 0
+        self.sb_epoch += 1
         self.grid = self._make_grid(self.cols, self.rows)
         self.cx = 0
         self.cy = 0
@@ -813,9 +819,12 @@ class VTScreen:
                         for ry in range(0, last_non_empty + 1):
                             self.scrollback.append(self.grid[ry])
                             self.total_pushed_scrollback += 1
+                            self.native_pushed_sb += 1
                 self.grid = [[blank for _ in range(self.cols)] for _ in range(self.rows)]
             elif p0 == 3:
                 self.scrollback.clear()
+                self.native_pushed_sb = 0
+                self.sb_epoch += 1
         elif final == "K":  # EL (Erase in Line)
             blank = self._erase_cell()
             row = self.grid[self.cy]
@@ -986,6 +995,38 @@ class VTScreen:
                     i += 5
                     continue
             i += 1
+
+    def find_scroll_offset_for_anchors(self, anchors: list[tuple[int, str]]) -> int | None:
+        """Locate the best matching `(screen_y, normalized_phrase)` in `scrollback + grid` (scanning newest first)
+        and return the `scroll_offset` that keeps that line anchored at `screen_y`.
+        """
+        sb_len = len(self.scrollback)
+        if sb_len <= 0 or not anchors:
+            return None
+
+        def _norm_row(row: list[VTCell]) -> str:
+            raw = "".join(c[0] for c in row if c[0] != WIDE_CONT)
+            low = raw.lower().replace("(ctrl+o to expand)", " ").replace("(ctrl+o to collapse)", " ")
+            if "─── ↑ full" in low or "────────" in low or "? for shortcuts" in low:
+                return ""
+            words = "".join(ch if (ch.isalnum() or ch == " ") else " " for ch in low).split()
+            return " ".join(words)
+
+        combined_norms = [_norm_row(r) for r in self.scrollback] + [_norm_row(r) for r in self.grid]
+        total = len(combined_norms)
+        for screen_y, phrase in anchors:
+            if not phrase:
+                continue
+            for idx in range(total - 1, -1, -1):
+                cur_n = combined_norms[idx]
+                if not cur_n:
+                    continue
+                pair_n = f"{cur_n} {combined_norms[idx + 1]}" if (idx + 1 < total and combined_norms[idx + 1]) else cur_n
+                if phrase in pair_n:
+                    match_i = idx if (phrase in cur_n or cur_n.startswith(phrase[:10])) else min(total - 1, idx + 1)
+                    off = total - self.rows - match_i + int(screen_y)
+                    return max(0, min(sb_len, off))
+        return None
 
     def export_viewport_rle(self, scroll_offset: int = 0) -> tuple[list[RowRuns], int]:
         """Return (rle_rows, clamped_scroll_offset) for fast <0.4ms socket serialization."""
