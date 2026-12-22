@@ -16,6 +16,7 @@ import shutil
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -41,6 +42,15 @@ DEFAULT_AGY_BIN = shutil.which("agy") or str(Path.home() / ".local" / "bin" / "a
 DEFAULT_CLAUDE_BIN = shutil.which("claude") or str(Path.home() / ".local" / "bin" / "claude")
 DEFAULT_CODEX_BIN = shutil.which("codex") or str(Path.home() / ".local" / "bin" / "codex")
 DEFAULT_PI_BIN = shutil.which("pi") or str(Path.home() / ".local" / "bin" / "pi")
+
+
+def _write_meta(meta_path: Path, meta: dict[str, object]) -> None:
+    try:
+        tmp_meta = meta_path.with_suffix(".json.tmp")
+        tmp_meta.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        os.replace(tmp_meta, meta_path)
+    except OSError:
+        pass
 
 
 def _copy_winsize(src_fd: int, dst_fd: int) -> None:
@@ -278,24 +288,21 @@ def run_host(
     if is_tty:
         _copy_winsize(stdin_fd, master_fd)
 
-    meta = {
-        "pid": os.getpid(),
-        "child_pid": child_pid,
-        "tty": tty_name,
-        "cid": cid,
-        "provider": provider,
-        "key": short_key,
-        "title": title,
-        "workspace": os.getcwd(),
-        "sock": str(sock_path),
-        "started_at": time.time(),
-    }
-    try:
-        tmp_meta = meta_path.with_suffix(".json.tmp")
-        tmp_meta.write_text(json.dumps(meta, indent=2), encoding="utf-8")
-        os.replace(tmp_meta, meta_path)
-    except OSError:
-        pass
+    _write_meta(
+        meta_path,
+        {
+            "pid": os.getpid(),
+            "child_pid": child_pid,
+            "tty": tty_name,
+            "cid": cid,
+            "provider": provider,
+            "key": short_key,
+            "title": title,
+            "workspace": os.getcwd(),
+            "sock": str(sock_path),
+            "started_at": time.time(),
+        },
+    )
 
     def _on_winch(_signum, _frame) -> None:
         if is_tty:

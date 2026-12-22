@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from .ansi import short_session_key
+from .ansi import sanitize_inline, short_session_key
 from .mux import DEFAULT_WORKSPACE, LiveMuxSession, get_superseded_wrappers, list_live_sessions
 
 AGY_DIR = Path(
@@ -2589,7 +2589,7 @@ def _format_pi_tool(
     headline = f"Running {name}…"
 
     if name in ("bash", "powershell"):
-        cmd_s = sanitize_inline_light(str(args.get("command") or "")).strip()
+        cmd_s = sanitize_inline(str(args.get("command") or ""), strip_edges=True)
         call_lbl = f"Bash({cmd_s[:56]})" if cmd_s else "Bash()"
         headline = f"Running {cmd_s[:38]}…" if cmd_s else "Running command…"
     elif name == "read":
@@ -2769,7 +2769,12 @@ def _parse_pi_jsonl_fast(jsonl_path: Path) -> dict[str, Any]:
         elif rt == "message":
             msg = r.get("message") if isinstance(r.get("message"), dict) else {}
             role = str(msg.get("role") or "")
-            m_ts = float(msg.get("timestamp") or 0.0)
+            raw_mts = msg.get("timestamp")
+            m_ts = (
+                float(raw_mts)
+                if isinstance(raw_mts, (int, float))
+                else parse_iso_ts(str(raw_mts or ""))
+            )
             if m_ts > 1e11:
                 m_ts /= 1000.0
             eff_ts = m_ts if m_ts > 0 else ts
@@ -2904,7 +2909,10 @@ def _load_pi_sessions(
         ):
             pi_info = cached["data"]
         else:
-            pi_info = _parse_pi_jsonl_fast(jpath)
+            try:
+                pi_info = _parse_pi_jsonl_fast(jpath)
+            except Exception:
+                continue
             pi_cache[key] = {
                 "mtime_ns": fst.st_mtime_ns,
                 "size": fst.st_size,
@@ -3269,35 +3277,45 @@ def load_sessions(
         if len(sessions) >= limit:
             break
 
-    # Merge recent Claude Code (`~/.claude/projects/*/*.jsonl`) & OpenAI Codex (`~/.codex/sessions/...`) sessions!
-    claude_sessions, claude_dirty = _load_claude_sessions(limit=limit, st=st, live=live, cache=cache)
-    if claude_dirty:
-        cache_dirty = True
+    # Merge recent Claude Code (`~/.claude/projects/*/*.jsonl`), OpenAI Codex (`~/.codex/sessions/...`), & Pi (`~/.pi/agent/sessions/...`) sessions!
+    # Isolate each provider loader so a malformed transcript in one harness can NEVER crash `ags` startup!
     seen_cids = {s.conversation_id for s in sessions}
-    for cs in claude_sessions:
-        if cs.conversation_id not in seen_cids:
-            sessions.append(cs)
-            seen_cids.add(cs.conversation_id)
+    try:
+        claude_sessions, claude_dirty = _load_claude_sessions(limit=limit, st=st, live=live, cache=cache)
+        if claude_dirty:
+            cache_dirty = True
+        for cs in claude_sessions:
+            if cs.conversation_id not in seen_cids:
+                sessions.append(cs)
+                seen_cids.add(cs.conversation_id)
+    except Exception:
+        pass
 
-    codex_sessions, codex_dirty = _load_codex_sessions(
-        limit=limit, st=st, live=live, cache=cache, include_ephemeral=include_ephemeral
-    )
-    if codex_dirty:
-        cache_dirty = True
-    for cxs in codex_sessions:
-        if cxs.conversation_id not in seen_cids:
-            sessions.append(cxs)
-            seen_cids.add(cxs.conversation_id)
+    try:
+        codex_sessions, codex_dirty = _load_codex_sessions(
+            limit=limit, st=st, live=live, cache=cache, include_ephemeral=include_ephemeral
+        )
+        if codex_dirty:
+            cache_dirty = True
+        for cxs in codex_sessions:
+            if cxs.conversation_id not in seen_cids:
+                sessions.append(cxs)
+                seen_cids.add(cxs.conversation_id)
+    except Exception:
+        pass
 
-    pi_sessions, pi_dirty = _load_pi_sessions(
-        limit=limit, st=st, live=live, cache=cache, include_ephemeral=include_ephemeral
-    )
-    if pi_dirty:
-        cache_dirty = True
-    for pis in pi_sessions:
-        if pis.conversation_id not in seen_cids:
-            sessions.append(pis)
-            seen_cids.add(pis.conversation_id)
+    try:
+        pi_sessions, pi_dirty = _load_pi_sessions(
+            limit=limit, st=st, live=live, cache=cache, include_ephemeral=include_ephemeral
+        )
+        if pi_dirty:
+            cache_dirty = True
+        for pis in pi_sessions:
+            if pis.conversation_id not in seen_cids:
+                sessions.append(pis)
+                seen_cids.add(pis.conversation_id)
+    except Exception:
+        pass
 
     # Materialize any freshly forked or newly created live sessions (`agy` `/fork`, `ags new`, etc.)
     # that have not yet written a summary row into `conversation_summaries.db`!
@@ -4130,21 +4148,30 @@ def load_stage_feed(
         return cached[2]
 
     if provider == "claude":
-        trimmed = _load_claude_stage_feed(tp, max_events=max_events)
+        try:
+            trimmed = _load_claude_stage_feed(tp, max_events=max_events)
+        except Exception:
+            trimmed = []
         if len(_STAGE_FEED_CACHE) > 24:
             _STAGE_FEED_CACHE.clear()
         _STAGE_FEED_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, trimmed)
         return trimmed
 
     if provider == "codex":
-        trimmed = _load_codex_stage_feed(tp, max_events=max_events)
+        try:
+            trimmed = _load_codex_stage_feed(tp, max_events=max_events)
+        except Exception:
+            trimmed = []
         if len(_STAGE_FEED_CACHE) > 24:
             _STAGE_FEED_CACHE.clear()
         _STAGE_FEED_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, trimmed)
         return trimmed
 
     if provider == "pi":
-        trimmed = _load_pi_stage_feed(tp, max_events=max_events)
+        try:
+            trimmed = _load_pi_stage_feed(tp, max_events=max_events)
+        except Exception:
+            trimmed = []
         if len(_STAGE_FEED_CACHE) > 24:
             _STAGE_FEED_CACHE.clear()
         _STAGE_FEED_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, trimmed)
