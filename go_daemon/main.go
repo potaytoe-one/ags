@@ -425,7 +425,7 @@ func (d *daemonServer) housekeepingLoop() {
 			probeIV := 999999 * time.Second
 			if d.resolvedCID == "" {
 				probeIV = 350 * time.Millisecond
-			} else if d.cfg.provider == "agy" || d.cfg.provider == "codex" {
+			} else if d.cfg.provider == "agy" || d.cfg.provider == "codex" || d.cfg.provider == "pi" {
 				probeIV = 2500 * time.Millisecond
 			}
 			if lastProbe.IsZero() || nowT.Sub(lastProbe) >= probeIV {
@@ -993,6 +993,20 @@ func buildChildCommand(cfg serveConfig) []string {
 		if cfg.initialPrompt != "" {
 			cmd = append(cmd, cfg.initialPrompt)
 		}
+	case "pi":
+		if cfg.cid != "" && cfg.forkSession {
+			cmd = append(cmd, "--fork", cfg.cid)
+			if cfg.title != "" {
+				cmd = append(cmd, "-n", cfg.title)
+			}
+		} else if cfg.cid != "" {
+			cmd = append(cmd, "--session", cfg.cid)
+		} else if cfg.title != "" && !strings.HasPrefix(strings.ToLower(cfg.title), "new ") {
+			cmd = append(cmd, "-n", cfg.title)
+		}
+		if cfg.initialPrompt != "" {
+			cmd = append(cmd, cfg.initialPrompt)
+		}
 	default:
 		if cfg.cid != "" {
 			cmd = append(cmd, "--conversation", cfg.cid)
@@ -1291,11 +1305,11 @@ func parseServeArgs(args []string) (serveConfig, error) {
 
 func main() {
 	if len(os.Args) >= 2 && os.Args[1] == "--version" {
-		fmt.Println("ags-pty-daemon 1.2.0 (go native)")
+		fmt.Println("ags-pty-daemon 1.3.0 (go native)")
 		os.Exit(0)
 	}
 	if len(os.Args) < 2 || os.Args[1] != "serve" {
-		fmt.Fprintln(os.Stderr, "usage: ags-pty-daemon serve --key <key> --bin <path> [--provider agy|claude|codex] ...")
+		fmt.Fprintln(os.Stderr, "usage: ags-pty-daemon serve --key <key> --bin <path> [--provider agy|claude|codex|pi] ...")
 		os.Exit(2)
 	}
 	cfg, err := parseServeArgs(os.Args[2:])

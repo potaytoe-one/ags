@@ -33,6 +33,7 @@ from .ansi import (
     BG_PILL_CORAL,
     BG_PILL_DISABLE,
     BG_PILL_IDLE,
+    BG_PILL_PI,
     BG_PILL_RESUME,
     BG_RIBBON,
     BG_TOPBAR,
@@ -68,6 +69,7 @@ from .ansi import (
     FG_GOLD,
     FG_IDLE,
     FG_MUTED,
+    FG_PI,
     FG_PILL_BOOT_ON,
     FG_PILL_DISABLE,
     FG_PILL_RESUME,
@@ -109,9 +111,9 @@ class ViewState:
     attachments: dict[str, list[str]] | None = None
     attach_results: list[tuple[str, str, str]] | None = None
     attach_idx: int = 0
-    provider_filter: str = "all"  # "all" | "agy" | "claude" | "codex"
-    new_provider: str = "agy"     # "agy" | "claude" | "codex"
-    fork_provider: str = ""       # "" (same as source) | "agy" | "claude" | "codex"
+    provider_filter: str = "all"  # "all" | "agy" | "claude" | "codex" | "pi"
+    new_provider: str = "agy"     # "agy" | "claude" | "codex" | "pi"
+    fork_provider: str = ""       # "" (same as source) | "agy" | "claude" | "codex" | "pi"
     use_worktree: bool = False    # Isolate forked/new session in a dedicated Git worktree + branch
     anchor_cid: str = ""          # User-starred Top-Left quick-access anchor session (`S` / `ags star`)
     notify_mode: str = "bell"     # "bell" | "desktop" | "off"
@@ -180,11 +182,13 @@ def _short_path(path: str) -> str:
 
 
 def _provider_style(provider: str, dimmed: bool = False) -> tuple[str, str, str]:
-    """Return (label, fg_color, pill_bg) for 'agy' vs 'claude' vs 'codex'."""
+    """Return (label, fg_color, pill_bg) for 'agy' vs 'claude' vs 'codex' vs 'pi'."""
     if provider == "claude":
         return ("claude", FG_DIM if dimmed else FG_CLAUDE, BG_PILL_CLAUDE)
     if provider == "codex":
         return ("codex", FG_DIM if dimmed else FG_CODEX, BG_PILL_CODEX)
+    if provider == "pi":
+        return ("pi", FG_DIM if dimmed else FG_PI, BG_PILL_PI)
     return ("agy", FG_DIM if dimmed else FG_AGY, BG_PILL_AGY)
 
 
@@ -252,6 +256,8 @@ def _resume_cmd_pair(s: SessionRecord, cid_override: str = "") -> tuple[str, str
         return f"claude -r {cid}", f"claude -r {sid}"
     if s.provider == "codex":
         return f"codex resume {cid}", f"ags resume {sid}"
+    if s.provider == "pi":
+        return f"pi --session {cid}", f"ags resume {sid}"
     # Inside any new `agy` session, `/resume <full-uuid>` and `/resume <8-char-prefix>` both work natively!
     return f"/resume {cid}", f"/resume {sid}"
 
@@ -437,7 +443,7 @@ def _draw_top_bars(
             action="toggle_hide_disabled",
         )
 
-    # Provider filter pill (`ALL` | `agy` | `claude` | `codex`)
+    # Provider filter pill (`ALL` | `agy` | `claude` | `codex` | `pi`)
     cx += 1
     if vs.provider_filter == "agy":
         pf_lbl, pf_fg, pf_bg = " ● agy only (g) ", FG_AGY, BG_PILL_AGY
@@ -445,8 +451,10 @@ def _draw_top_bars(
         pf_lbl, pf_fg, pf_bg = " ● claude only (g) ", FG_CLAUDE, BG_PILL_CLAUDE
     elif vs.provider_filter == "codex":
         pf_lbl, pf_fg, pf_bg = " ● codex only (g) ", FG_CODEX, BG_PILL_CODEX
+    elif vs.provider_filter == "pi":
+        pf_lbl, pf_fg, pf_bg = " ● pi only (g) ", FG_PI, BG_PILL_PI
     else:
-        pf_lbl, pf_fg, pf_bg = " agy + claude + codex (g) ", FG_SUB, BG_PILL
+        pf_lbl, pf_fg, pf_bg = " all agents (g) ", FG_SUB, BG_PILL
     cx += canvas.draw_pill(cx, 0, pf_lbl, fg=pf_fg, bg=pf_bg, bold=(vs.provider_filter != "all"), action="cycle_provider_filter")
 
     if vs.view_mode == "grid":
@@ -520,6 +528,7 @@ def _draw_top_bars(
     n_agy = sum(1 for s in live_pool if s.provider == "agy")
     n_claude = sum(1 for s in live_pool if s.provider == "claude")
     n_codex = sum(1 for s in live_pool if s.provider == "codex")
+    n_pi = sum(1 for s in live_pool if s.provider == "pi")
     n_busy = sum(
         1 for s in live_pool if s.sending_prompt or s.is_thinking or s.session_state == "busy"
     )
@@ -539,7 +548,7 @@ def _draw_top_bars(
     tot_tokens = sum(s.tokens for s in sessions)
     pin_part = f" · ◈ {n_pinned} pinned" if n_pinned else ""
     right_str = (
-        f"{n_agy} agy · {n_claude} claude · {n_codex} codex{pin_part} · "
+        f"{n_agy} agy · {n_claude} claude · {n_codex} codex · {n_pi} pi{pin_part} · "
         f"✻ {n_busy} busy · ● {n_done} completed · ● {n_idle} idle · ↓ {format_tokens(tot_tokens)}"
     )
     rw = str_width(right_str)
@@ -550,6 +559,8 @@ def _draw_top_bars(
         rx += canvas.put_text(rx, 0, f"{n_claude} claude", fg=FG_CLAUDE, bg=BG_TOPBAR, bold=True)
         rx += canvas.put_text(rx, 0, " · ", fg=FG_DIM, bg=BG_TOPBAR)
         rx += canvas.put_text(rx, 0, f"{n_codex} codex", fg=FG_CODEX, bg=BG_TOPBAR, bold=True)
+        rx += canvas.put_text(rx, 0, " · ", fg=FG_DIM, bg=BG_TOPBAR)
+        rx += canvas.put_text(rx, 0, f"{n_pi} pi", fg=FG_PI, bg=BG_TOPBAR, bold=True)
         if n_pinned:
             rx += canvas.put_text(rx, 0, " · ", fg=FG_DIM, bg=BG_TOPBAR)
             rx += canvas.put_text(rx, 0, f"◈ {n_pinned} pinned", fg=FG_GOLD, bg=BG_TOPBAR, bold=True)
@@ -2368,7 +2379,7 @@ def _draw_modal_overlay(canvas: Canvas, vs: ViewState, active_session: SessionRe
         mh = 15
         mx = (w - mw) // 2
         my = max(1, (h - mh) // 2)
-        eff_fp = vs.fork_provider if vs.fork_provider in ("agy", "claude", "codex") else s.provider
+        eff_fp = vs.fork_provider if vs.fork_provider in ("agy", "claude", "codex", "pi") else s.provider
         is_cross_fp = eff_fp != s.provider
         _, src_fg, _ = _provider_style(s.provider)
         _, dst_fg, _ = _provider_style(eff_fp)
@@ -2376,9 +2387,13 @@ def _draw_modal_overlay(canvas: Canvas, vs: ViewState, active_session: SessionRe
             f"handoff {s.provider} → {eff_fp} (full context)"
             if is_cross_fp
             else (
-                "native codex fork"
-                if s.provider == "codex"
-                else ("native --fork-session" if s.provider == "claude" else "native /fork")
+                "native pi --fork"
+                if s.provider == "pi"
+                else (
+                    "native codex fork"
+                    if s.provider == "codex"
+                    else ("native --fork-session" if s.provider == "claude" else "native /fork")
+                )
             )
         )
         hdr_verb = (
@@ -2440,6 +2455,17 @@ def _draw_modal_overlay(canvas: Canvas, vs: ViewState, active_session: SessionRe
             bold=(eff_fp == "codex"),
             action="set_fork_provider",
             payload="codex",
+        )
+        px += 1
+        px += canvas.draw_pill(
+            px,
+            my + 4,
+            " ● pi ",
+            fg=FG_PI,
+            bg=BG_PILL_PI if eff_fp == "pi" else BG_PILL,
+            bold=(eff_fp == "pi"),
+            action="set_fork_provider",
+            payload="pi",
         )
         canvas.put_text(px + 2, my + 4, "(^G cross-fork)", max_w=max(1, mw - (px - mx) - 4), fg=FG_MUTED, bg=BG_MODAL)
 
@@ -2531,6 +2557,7 @@ def _draw_modal_overlay(canvas: Canvas, vs: ViewState, active_session: SessionRe
         is_agy = vs.new_provider == "agy"
         is_cl = vs.new_provider == "claude"
         is_cx = vs.new_provider == "codex"
+        is_pi = vs.new_provider == "pi"
         _, p_fg, _ = _provider_style(vs.new_provider)
         canvas.draw_box(mx, my, mw, mh, border_fg=p_fg, bg=BG_MODAL, bold_border=True)
         canvas.put_text(
@@ -2553,6 +2580,10 @@ def _draw_modal_overlay(canvas: Canvas, vs: ViewState, active_session: SessionRe
         px += 1
         px += canvas.draw_pill(
             px, my + 2, " ● codex ", fg=FG_CODEX, bg=BG_PILL_CODEX if is_cx else BG_PILL, bold=is_cx, action="set_new_provider", payload="codex"
+        )
+        px += 1
+        px += canvas.draw_pill(
+            px, my + 2, " ● pi ", fg=FG_PI, bg=BG_PILL_PI if is_pi else BG_PILL, bold=is_pi, action="set_new_provider", payload="pi"
         )
         canvas.put_text(px + 2, my + 2, "(^G to cycle)", max_w=max(1, mw - (px - mx) - 4), fg=FG_MUTED, bg=BG_MODAL)
 
@@ -2882,7 +2913,7 @@ def _draw_modal_overlay(canvas: Canvas, vs: ViewState, active_session: SessionRe
             ("Ctrl+E (inside Terminal)", "Toggle Full-Width Terminal Zoom ↔ Stage Manager side rails"),
             ("o / Option+O (⌥O)", "Focus open window, or pop embedded terminal out to detached window"),
             ("Ctrl+D (on external window)", "Pull an external Terminal.app window straight into ags"),
-            ("F (Board) / Ctrl+F (Term)", "Fork chat (^G switches agy/claude/codex cross-fork · ^T isolates Git Worktree!)"),
+            ("F (Board) / Ctrl+F (Term)", "Fork chat (^G switches agy/claude/codex/pi cross-fork · ^T isolates Git Worktree!)"),
             ("S (Board) · ! (Alerts)", "Star/unstar Top-Left ★ TOP quick slot (S) · Cycle Bell/Desktop/Mute alerts (!)"),
             ("Status Color Rule", "Yellow/Orange = WIP Busy · Green = Completed (<24h) · Blue = Idle (>24h or clicked away)"),
             ("d / Click [⊘] · z (Archive)", "Kill session & move to Archive · z opens Archive (>72h inactive live there; Pins never archive!)"),
@@ -2890,7 +2921,7 @@ def _draw_modal_overlay(canvas: Canvas, vs: ViewState, active_session: SessionRe
             ("Click Title / n / ^N", "Rename any chat inline right then & there"),
             ("+ File (^A) or Drag-Drop", "Inject file/PDF/image paths straight into your live terminal"),
             ("Ctrl+L", "Force crisp full-screen redraw at any time (Board or Terminal)"),
-            ("w / g / c / q", "Toggle closed <72h chats (w), agy/claude/codex (g), New chat (c), Quit (q)"),
+            ("w / g / c / q", "Toggle closed <72h chats (w), agy/claude/codex/pi (g), New chat (c), Quit (q)"),
         ]
         ry = my + 2
         for k_txt, desc in rows:

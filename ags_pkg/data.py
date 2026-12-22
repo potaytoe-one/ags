@@ -33,6 +33,14 @@ _CODEX_ROLLOUT_UUID_RE = re.compile(
 
 def _codex_home_dir() -> Path:
     return Path(os.path.expanduser(os.environ.get("CODEX_HOME", str(CODEX_DIR))))
+
+
+def _pi_sessions_dir() -> Path:
+    s_env = os.environ.get("PI_CODING_AGENT_SESSION_DIR", "").strip()
+    if s_env:
+        return Path(os.path.expanduser(s_env))
+    a_env = os.environ.get("PI_CODING_AGENT_DIR", "~/.pi/agent").strip()
+    return Path(os.path.expanduser(a_env)) / "sessions"
 DB_PATH = AGY_DIR / "conversation_summaries.db"
 META_JSON_PATH = AGY_DIR / "cache" / "conversation_metadata.json"
 LAST_CONVS_PATH = AGY_DIR / "cache" / "last_conversations.json"
@@ -116,7 +124,7 @@ class SessionRecord:
     thinking_snippet: str = ""
     active_turn_elapsed: float = 0.0
     # Provider & raw transcript location
-    provider: str = "agy"  # "agy" | "claude" | "codex"
+    provider: str = "agy"  # "agy" | "claude" | "codex" | "pi"
     transcript_path: str = ""
     # Normalized status: "busy" (amber) | "completed" (green) | "idle" (blue, live) | "closed" (dim) | "archived" | "disabled"
     session_state: str = "idle"
@@ -503,7 +511,7 @@ def _extract_project_workspace(file_path: str) -> str | None:
     if not is_win_drive and not file_path.startswith(("/Users/", "/home/")):
         return None
     norm_sl = file_path.replace("\\", "/")
-    if "/.gemini/" in norm_sl or "/.codex/" in norm_sl or norm_sl.startswith(("/tmp/", "/private/tmp/")):
+    if "/.gemini/" in norm_sl or "/.codex/" in norm_sl or "/.pi/" in norm_sl or norm_sl.startswith(("/tmp/", "/private/tmp/")):
         return None
     p = Path(file_path)
     parts = p.parts
@@ -2554,6 +2562,461 @@ def _load_codex_sessions(
     return records, dirty
 
 
+def _extract_pi_text_parts(content: Any, multiline: bool = False) -> str:
+    if isinstance(content, str):
+        return clean_user_multiline(content) if multiline else clean_user_text(content)
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                t = str(item.get("text") or "").strip()
+                if t:
+                    parts.append(t)
+        joined = "\n".join(parts)
+        return clean_user_multiline(joined) if multiline else clean_user_text(joined)
+    return ""
+
+
+def _format_pi_tool(
+    block: dict[str, Any],
+    res_map: dict[str, tuple[str, bool]],
+) -> tuple[ToolTrace, str]:
+    name = str(block.get("name") or "tool").strip()
+    args = block.get("arguments") if isinstance(block.get("arguments"), dict) else {}
+    call_id = str(block.get("id") or "")
+    diff_del = ""
+    diff_add = ""
+    headline = f"Running {name}…"
+
+    if name in ("bash", "powershell"):
+        cmd_s = sanitize_inline_light(str(args.get("command") or "")).strip()
+        call_lbl = f"Bash({cmd_s[:56]})" if cmd_s else "Bash()"
+        headline = f"Running {cmd_s[:38]}…" if cmd_s else "Running command…"
+    elif name == "read":
+        p_s = str(args.get("path") or "")
+        bn = os.path.basename(p_s.rstrip("/\\")) or p_s[:36]
+        call_lbl = f"Read({bn})"
+        headline = f"Reading {bn}…"
+    elif name == "edit":
+        p_s = str(args.get("path") or "")
+        bn = os.path.basename(p_s.rstrip("/\\")) or p_s[:36]
+        call_lbl = f"Update({bn})"
+        headline = f"Editing {bn}…"
+        old_t = str(args.get("oldText") or "")
+        new_t = str(args.get("newText") or "")
+        if not old_t and isinstance(args.get("edits"), list) and args["edits"]:
+            e0 = args["edits"][0] if isinstance(args["edits"][0], dict) else {}
+            old_t = str(e0.get("oldText") or "")
+            new_t = str(e0.get("newText") or "")
+        for ln in old_t.splitlines():
+            if ln.strip():
+                diff_del = f"- {ln.strip()[:56]}"
+                break
+        for ln in new_t.splitlines():
+            if ln.strip():
+                diff_add = f"+ {ln.strip()[:56]}"
+                break
+    elif name == "write":
+        p_s = str(args.get("path") or "")
+        bn = os.path.basename(p_s.rstrip("/\\")) or p_s[:36]
+        call_lbl = f"Write({bn})"
+        headline = f"Writing {bn}…"
+    elif name == "grep":
+        pat = str(args.get("pattern") or "")[:40]
+        call_lbl = f"Grep({pat})"
+        headline = f"Searching '{pat[:28]}'…"
+    elif name == "find":
+        pat = str(args.get("pattern") or "")[:40]
+        call_lbl = f"Find({pat})"
+        headline = f"Finding {pat[:28]}…"
+    elif name == "ls":
+        p_s = str(args.get("path") or ".")[:36]
+        call_lbl = f"Ls({p_s})"
+        headline = f"Listing {p_s}…"
+    else:
+        first_v = ""
+        for v in args.values():
+            if isinstance(v, (str, int, float)) and str(v).strip():
+                first_v = str(v).strip()[:40]
+                break
+        call_lbl = f"{name}({first_v})" if first_v else f"{name}()"
+
+    sub = ""
+    sub_kind = "info"
+    if call_id and call_id in res_map:
+        out_txt, is_err = res_map[call_id]
+        first_ln = next((ln.strip() for ln in out_txt.splitlines() if ln.strip()), "")
+        if is_err:
+            sub = f"✗ {first_ln[:56] or 'tool error'}"
+            sub_kind = "err"
+        elif first_ln:
+            sub = f"✓ {first_ln[:56]}"
+            sub_kind = "ok"
+        else:
+            sub = "✓ completed"
+            sub_kind = "ok"
+
+    return (
+        ToolTrace(
+            call=call_lbl,
+            sub=sub,
+            sub_kind=sub_kind,
+            diff_del=diff_del,
+            diff_add=diff_add,
+        ),
+        headline,
+    )
+
+
+def _parse_pi_jsonl_fast(jsonl_path: Path) -> dict[str, Any]:
+    stem = jsonl_path.stem
+    fallback_id = stem.split("_", 1)[1].strip() if "_" in stem else stem
+    info: dict[str, Any] = {
+        "session_id": fallback_id,
+        "parent_id": "",
+        "session_name": "",
+        "cwd": "",
+        "model": "pi",
+        "tokens": 0,
+        "step_count": 0,
+        "first_ts": 0.0,
+        "last_ts": 0.0,
+        "last_user_ts": 0.0,
+        "first_user": "",
+        "last_user": "",
+        "last_assistant": "",
+        "traces": [],
+        "turn_in_flight": False,
+        "thinking_headline": "",
+        "thinking_snippet": "",
+    }
+    try:
+        sz = jsonl_path.stat().st_size
+        if sz <= 0:
+            return info
+        with jsonl_path.open("rb") as fp:
+            if sz <= 393216:
+                head_rows = _parse_json_lines(fp.read(), skip_first_partial=False)
+                tail_rows = head_rows
+            else:
+                head_rows = _parse_json_lines(fp.read(HEAD_READ_BYTES), skip_first_partial=False)
+                fp.seek(max(0, sz - TAIL_READ_BYTES))
+                tail_rows = _parse_json_lines(fp.read(TAIL_READ_BYTES), skip_first_partial=True)
+    except OSError:
+        return info
+
+    for r in head_rows:
+        rt = r.get("type")
+        ts = parse_iso_ts(str(r.get("timestamp") or ""))
+        if ts > 0 and (info["first_ts"] <= 0 or ts < info["first_ts"]):
+            info["first_ts"] = ts
+        if rt == "session":
+            sid = str(r.get("id") or "").strip()
+            if sid:
+                info["session_id"] = sid
+            cwd = str(r.get("cwd") or "").strip()
+            if cwd:
+                info["cwd"] = cwd
+            ps = str(r.get("parentSession") or "").strip()
+            if ps:
+                p_stem = Path(ps).stem
+                info["parent_id"] = p_stem.split("_", 1)[1].strip() if "_" in p_stem else p_stem
+        elif rt == "session_info":
+            nm = str(r.get("name") or "").strip()
+            if nm:
+                info["session_name"] = nm
+        elif rt == "model_change":
+            mid = str(r.get("modelId") or "").strip()
+            if mid:
+                info["model"] = mid
+        elif rt == "message" and not info["first_user"]:
+            msg = r.get("message") if isinstance(r.get("message"), dict) else {}
+            if msg.get("role") == "user":
+                u_t = _extract_pi_text_parts(msg.get("content"), multiline=False)
+                if u_t:
+                    info["first_user"] = u_t
+
+    res_map: dict[str, tuple[str, bool]] = {}
+    for r in tail_rows:
+        if r.get("type") == "message":
+            msg = r.get("message") if isinstance(r.get("message"), dict) else {}
+            if msg.get("role") == "toolResult":
+                tc_id = str(msg.get("toolCallId") or "")
+                if tc_id:
+                    out_s = _extract_pi_text_parts(msg.get("content"), multiline=True)
+                    res_map[tc_id] = (out_s, bool(msg.get("isError")))
+
+    raw_traces: list[dict[str, str]] = []
+    total_tok = 0
+    steps = 0
+
+    for r in tail_rows:
+        rt = r.get("type")
+        ts = parse_iso_ts(str(r.get("timestamp") or ""))
+        if ts > info["last_ts"]:
+            info["last_ts"] = ts
+        if rt == "session_info":
+            nm = str(r.get("name") or "").strip()
+            if nm:
+                info["session_name"] = nm
+        elif rt == "model_change":
+            mid = str(r.get("modelId") or "").strip()
+            if mid:
+                info["model"] = mid
+        elif rt == "usage":
+            u_obj = r.get("usage") if isinstance(r.get("usage"), dict) else {}
+            total_tok += int(u_obj.get("totalTokens") or 0)
+        elif rt == "message":
+            msg = r.get("message") if isinstance(r.get("message"), dict) else {}
+            role = str(msg.get("role") or "")
+            m_ts = float(msg.get("timestamp") or 0.0)
+            if m_ts > 1e11:
+                m_ts /= 1000.0
+            eff_ts = m_ts if m_ts > 0 else ts
+            if eff_ts > info["last_ts"]:
+                info["last_ts"] = eff_ts
+
+            if role == "user":
+                u_t = _extract_pi_text_parts(msg.get("content"), multiline=False)
+                if u_t:
+                    steps += 1
+                    if not info["first_user"]:
+                        info["first_user"] = u_t
+                    info["last_user"] = u_t
+                    info["last_user_ts"] = eff_ts
+                    info["turn_in_flight"] = True
+            elif role == "assistant":
+                m_id = str(msg.get("model") or "").strip()
+                if m_id:
+                    info["model"] = m_id
+                u_obj = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
+                t_tok = int(
+                    u_obj.get("totalTokens")
+                    or (
+                        int(u_obj.get("input") or 0)
+                        + int(u_obj.get("output") or 0)
+                        + int(u_obj.get("cacheRead") or 0)
+                        + int(u_obj.get("cacheWrite") or 0)
+                    )
+                )
+                total_tok += t_tok
+
+                blocks = msg.get("content") if isinstance(msg.get("content"), list) else []
+                for b in blocks:
+                    if not isinstance(b, dict):
+                        continue
+                    bt = b.get("type")
+                    if bt == "thinking":
+                        th = clean_assistant_text(str(b.get("thinking") or ""))
+                        if th:
+                            info["thinking_snippet"] = th[:220]
+                            first_sent = th.split(".")[0].strip()[:64]
+                            if first_sent:
+                                info["thinking_headline"] = first_sent
+                    elif bt == "toolCall":
+                        tr, hl = _format_pi_tool(b, res_map)
+                        info["thinking_headline"] = hl
+                        raw_traces.append(
+                            {
+                                "call": tr.call,
+                                "sub": tr.sub,
+                                "sub_kind": tr.sub_kind,
+                                "diff_del": tr.diff_del,
+                                "diff_add": tr.diff_add,
+                            }
+                        )
+                    elif bt == "text":
+                        txt_a = clean_assistant_text(str(b.get("text") or ""))
+                        if txt_a:
+                            info["last_assistant"] = txt_a
+
+                stop_r = str(msg.get("stopReason") or "")
+                info["turn_in_flight"] = stop_r == "toolUse"
+            elif role == "toolResult":
+                info["turn_in_flight"] = True
+
+    info["tokens"] = total_tok
+    info["step_count"] = max(1, steps)
+    info["traces"] = raw_traces[-6:]
+    if info["first_ts"] <= 0:
+        info["first_ts"] = info["last_ts"]
+    return info
+
+
+def _load_pi_sessions(
+    limit: int,
+    st: AgsState,
+    live: dict[str, LiveMuxSession],
+    cache: dict[str, Any],
+    include_ephemeral: bool = False,
+) -> tuple[list[SessionRecord], bool]:
+    pi_sdir = _pi_sessions_dir()
+    if not pi_sdir.is_dir():
+        return [], False
+
+    candidates: list[tuple[float, Path, str]] = []
+    seen_ids: set[str] = set()
+    try:
+        for jpath in pi_sdir.rglob("*.jsonl"):
+            try:
+                fst = jpath.stat()
+            except OSError:
+                continue
+            if fst.st_size < 60:
+                continue
+            stem = jpath.stem
+            cand_id = stem.split("_", 1)[1].strip() if "_" in stem else stem
+            if not cand_id or cand_id in seen_ids:
+                continue
+            seen_ids.add(cand_id)
+            candidates.append((fst.st_mtime, jpath, cand_id))
+    except OSError:
+        return [], False
+
+    if not candidates:
+        return [], False
+
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    pi_cache: dict[str, Any] = cache.setdefault("pi", {})
+    dirty = False
+    records: list[SessionRecord] = []
+    home = os.path.expanduser("~").rstrip("/")
+    custom_pi_dir = bool(os.environ.get("PI_CODING_AGENT_SESSION_DIR") or os.environ.get("PI_CODING_AGENT_DIR"))
+    live_pi_ids = {v.full_id for v in live.values() if v.full_id}
+
+    selected: list[tuple[float, Path, str]] = []
+    for mtime, jpath, cand_id in candidates:
+        if len(selected) < max(36, limit // 2) or cand_id in live_pi_ids or short_session_key(cand_id) in live:
+            selected.append((mtime, jpath, cand_id))
+
+    for mtime, jpath, cand_id in selected:
+        try:
+            fst = jpath.stat()
+        except OSError:
+            continue
+        key = str(jpath)
+        cached = pi_cache.get(key)
+        if (
+            isinstance(cached, dict)
+            and cached.get("mtime_ns") == fst.st_mtime_ns
+            and cached.get("size") == fst.st_size
+            and isinstance(cached.get("data"), dict)
+        ):
+            pi_info = cached["data"]
+        else:
+            pi_info = _parse_pi_jsonl_fast(jpath)
+            pi_cache[key] = {
+                "mtime_ns": fst.st_mtime_ns,
+                "size": fst.st_size,
+                "data": pi_info,
+            }
+            dirty = True
+
+        cid = str(pi_info.get("session_id") or cand_id)
+        pi_short = short_session_key(cid)
+        raw_cwd = str(pi_info.get("cwd") or "").strip()
+        if (
+            not include_ephemeral
+            and not custom_pi_dir
+            and raw_cwd.startswith(("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/"))
+            and cid not in st.custom_names
+            and cid not in st.pinned_slots
+            and pi_short not in live
+        ):
+            continue
+
+        first_u = str(pi_info.get("first_user") or "")
+        last_u = str(pi_info.get("last_user") or first_u)
+        last_a = str(pi_info.get("last_assistant") or "")
+        s_name = str(pi_info.get("session_name") or "").strip()
+        if not first_u and not last_u and not last_a and not s_name and pi_short not in live:
+            continue
+
+        ws = st.workspaces.get(cid) or raw_cwd or DEFAULT_WORKSPACE
+        if not os.path.isdir(ws):
+            ws = DEFAULT_WORKSPACE
+        repo_tag = "~" if ws.rstrip("/") == home else (os.path.basename(ws.rstrip("/")) or "developer")
+
+        mux_live = live.get(pi_short)
+        is_live = mux_live is not None
+        live_sname = mux_live.session_name if mux_live else ""
+
+        title = (
+            st.custom_names.get(cid, "").strip()
+            or s_name
+            or live_sname
+            or _distill_smart_title(first_u, last_u, Path("/nonexistent"), repo_tag)
+        )
+        summary = last_a if (last_a and last_a.lower() != title.lower()) else (last_u or first_u or f"Pi session in {repo_tag}")
+
+        parsed_last_ts = float(pi_info.get("last_ts") or 0.0)
+        lmt_ts = parsed_last_ts if parsed_last_ts > 0 else mtime
+        first_ts = float(pi_info.get("first_ts") or lmt_ts)
+        if first_ts <= 0 or first_ts > lmt_ts:
+            first_ts = lmt_ts
+        dur = max(0.0, lmt_ts - first_ts)
+
+        traces = [
+            ToolTrace(
+                call=tr.get("call", ""),
+                sub=tr.get("sub", ""),
+                sub_kind=tr.get("sub_kind", "info"),
+                diff_del=tr.get("diff_del", ""),
+                diff_add=tr.get("diff_add", ""),
+            )
+            for tr in pi_info.get("traces", [])
+            if isinstance(tr, dict) and tr.get("call")
+        ]
+
+        is_disabled = cid in st.disabled
+        is_boot = (cid in st.boot_enabled) and not is_disabled
+        now_ts = time.time()
+        is_thinking = bool(is_live and pi_info.get("turn_in_flight") and (now_ts - fst.st_mtime) < 35.0)
+        lu_ts = float(pi_info.get("last_user_ts") or 0.0)
+        engaged_ts = max(float(st.engaged_ts.get(cid, 0.0)), lu_ts if lu_ts > 0 else lmt_ts)
+        turn_el = max(0.0, (now_ts if is_thinking else lmt_ts) - lu_ts) if lu_ts > 0 else dur
+        tok_val = int(pi_info.get("tokens") or 0)
+        mdl_val = shorten_model(str(pi_info.get("model") or "pi"))
+
+        records.append(
+            SessionRecord(
+                conversation_id=cid,
+                title=title,
+                summary=summary,
+                workspace=ws,
+                repo_tag=repo_tag,
+                model_tag=mdl_val,
+                step_count=max(1, int(pi_info.get("step_count") or 1)),
+                tokens=tok_val,
+                last_modified_ts=lmt_ts,
+                first_created_ts=first_ts,
+                duration_sec=dur,
+                agy_status="RUNNING" if is_thinking else "IDLE",
+                parent_id=str(pi_info.get("parent_id") or ""),
+                last_user=last_u or "—",
+                last_assistant=last_a or ("Running tool actions…" if traces else "—"),
+                tool_traces=traces,
+                disabled=is_disabled,
+                boot_enabled=is_boot,
+                is_live=is_live,
+                mux_backend=mux_live.backend if mux_live else "",
+                mux_name=mux_live.mux_name if mux_live else f"pi-{pi_short}",
+                mux_tty=mux_live.tty if mux_live else "",
+                mux_attached=mux_live.attached if mux_live else False,
+                is_thinking=is_thinking,
+                thinking_headline=str(pi_info.get("thinking_headline") or ""),
+                thinking_snippet=str(pi_info.get("thinking_snippet") or ""),
+                active_turn_elapsed=turn_el,
+                provider="pi",
+                transcript_path=str(jpath),
+                last_engaged_ts=engaged_ts,
+                pinned_slot=st.pinned_slots.get(cid, -1),
+            )
+        )
+
+    return records, dirty
+
+
 def load_sessions(
     limit: int = 64,
     include_subagents: bool = False,
@@ -2826,6 +3289,16 @@ def load_sessions(
             sessions.append(cxs)
             seen_cids.add(cxs.conversation_id)
 
+    pi_sessions, pi_dirty = _load_pi_sessions(
+        limit=limit, st=st, live=live, cache=cache, include_ephemeral=include_ephemeral
+    )
+    if pi_dirty:
+        cache_dirty = True
+    for pis in pi_sessions:
+        if pis.conversation_id not in seen_cids:
+            sessions.append(pis)
+            seen_cids.add(pis.conversation_id)
+
     # Materialize any freshly forked or newly created live sessions (`agy` `/fork`, `ags new`, etc.)
     # that have not yet written a summary row into `conversation_summaries.db`!
     seen_shorts = {s.short_id for s in sessions}
@@ -2846,12 +3319,16 @@ def load_sessions(
                     break
                 except (OSError, ValueError):
                     pass
-        if not meta_md and lm.backend not in ("pty", "agy", "codex"):
+        if not meta_md and lm.backend not in ("pty", "agy", "codex", "pi"):
             continue
 
         prov_m = str(
             meta_md.get("provider")
-            or ("claude" if lm.backend == "claude" else ("codex" if lm.backend == "codex" else "agy"))
+            or (
+                "claude"
+                if lm.backend == "claude"
+                else ("codex" if lm.backend == "codex" else ("pi" if lm.backend == "pi" else "agy"))
+            )
         )
         ws_m = str(
             st.workspaces.get(eff_cid)
@@ -3259,13 +3736,32 @@ def find_session_by_query(sessions: list[SessionRecord], query: str) -> SessionR
 _STAGE_FEED_CACHE: dict[str, tuple[int, int, list[StageEvent]]] = {}
 _CLAUDE_TRANSCRIPT_PATH_CACHE: dict[str, str] = {}
 _CODEX_TRANSCRIPT_PATH_CACHE: dict[str, str] = {}
+_PI_TRANSCRIPT_PATH_CACHE: dict[str, str] = {}
 
 
 def get_transcript_file_sig(conversation_id: str, provider: str = "agy") -> tuple[str, int, int]:
     """Return `(transcript_path_str, st_mtime_ns, st_size)` in <10µs for live scrollback cache invalidation."""
     cid = (conversation_id or "").strip()
-    if len(cid) < 12 or cid.startswith(("new", "frk")):
+    if len(cid) < (8 if provider == "pi" else 12) or cid.startswith(("new", "frk")):
         return "", 0, 0
+    if provider == "pi":
+        cached_pi = _PI_TRANSCRIPT_PATH_CACHE.get(cid, "")
+        tp_pi = Path(cached_pi) if cached_pi else None
+        if tp_pi is None or not tp_pi.is_file():
+            tp_pi = None
+            pi_sdir = _pi_sessions_dir()
+            if pi_sdir.is_dir():
+                for cand_p in pi_sdir.rglob(f"*{cid}*.jsonl"):
+                    tp_pi = cand_p
+                    _PI_TRANSCRIPT_PATH_CACHE[cid] = str(cand_p)
+                    break
+        if tp_pi is None:
+            return "", 0, 0
+        try:
+            st_pi = tp_pi.stat()
+            return str(tp_pi), st_pi.st_mtime_ns, st_pi.st_size
+        except OSError:
+            return "", 0, 0
     if provider == "claude":
         cached_p = _CLAUDE_TRANSCRIPT_PATH_CACHE.get(cid, "")
         tp = Path(cached_p) if cached_p else None
@@ -3551,6 +4047,59 @@ def _load_codex_stage_feed(tp: Path, max_events: int = 180) -> list[StageEvent]:
     return events[-max_events:]
 
 
+def _load_pi_stage_feed(tp: Path, max_events: int = 180) -> list[StageEvent]:
+    read_bytes = 8388608 if max_events > 50 else 393216
+    try:
+        sz = tp.stat().st_size
+        with tp.open("rb") as fp:
+            if sz <= read_bytes:
+                rows = _parse_json_lines(fp.read(), skip_first_partial=False)
+            else:
+                fp.seek(max(0, sz - read_bytes))
+                rows = _parse_json_lines(fp.read(read_bytes), skip_first_partial=True)
+    except OSError:
+        return []
+
+    res_map: dict[str, tuple[str, bool]] = {}
+    for row in rows:
+        if row.get("type") == "message":
+            msg = row.get("message") if isinstance(row.get("message"), dict) else {}
+            if msg.get("role") == "toolResult":
+                tid = str(msg.get("toolCallId") or "")
+                if tid:
+                    res_map[tid] = (_extract_pi_text_parts(msg.get("content"), multiline=True), bool(msg.get("isError")))
+
+    events: list[StageEvent] = []
+    for row in rows:
+        if row.get("type") != "message":
+            continue
+        ts = parse_iso_ts(str(row.get("timestamp") or ""))
+        msg = row.get("message") if isinstance(row.get("message"), dict) else {}
+        role = str(msg.get("role") or "")
+        if role == "user":
+            u_txt = _extract_pi_text_parts(msg.get("content"), multiline=True)
+            if u_txt:
+                events.append(StageEvent(kind="user", text=u_txt, ts=ts))
+        elif role == "assistant":
+            blocks = msg.get("content") if isinstance(msg.get("content"), list) else []
+            for b in blocks:
+                if not isinstance(b, dict):
+                    continue
+                bt = b.get("type")
+                if bt == "thinking":
+                    th = clean_assistant_text(str(b.get("thinking") or ""))
+                    if th:
+                        events.append(StageEvent(kind="thinking", text=th[:340], ts=ts))
+                elif bt == "toolCall":
+                    tr, _ = _format_pi_tool(b, res_map)
+                    events.append(StageEvent(kind="tool", tool=tr, ts=ts))
+                elif bt == "text":
+                    md = _clean_stage_markdown(str(b.get("text") or ""))
+                    if md:
+                        events.append(StageEvent(kind="assistant", text=md, ts=ts))
+    return events[-max_events:]
+
+
 def load_stage_feed(
     conversation_id: str,
     max_events: int = 180,
@@ -3558,13 +4107,13 @@ def load_stage_feed(
     transcript_path: str = "",
 ) -> list[StageEvent]:
     """Load full untruncated conversation + tool stream for Center Stage & deep terminal scrollback."""
-    if not transcript_path and provider in ("claude", "codex"):
+    if not transcript_path and provider in ("claude", "codex", "pi"):
         sig_p, _, _ = get_transcript_file_sig(conversation_id, provider=provider)
         transcript_path = sig_p
     tp = Path(transcript_path) if transcript_path else (
         BRAIN_DIR / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
     )
-    if provider not in ("claude", "codex") and max_events > 30:
+    if provider not in ("claude", "codex", "pi") and max_events > 30:
         tp_full = tp.with_name("transcript_full.jsonl")
         if tp_full.is_file():
             tp = tp_full
@@ -3589,6 +4138,13 @@ def load_stage_feed(
 
     if provider == "codex":
         trimmed = _load_codex_stage_feed(tp, max_events=max_events)
+        if len(_STAGE_FEED_CACHE) > 24:
+            _STAGE_FEED_CACHE.clear()
+        _STAGE_FEED_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, trimmed)
+        return trimmed
+
+    if provider == "pi":
+        trimmed = _load_pi_stage_feed(tp, max_events=max_events)
         if len(_STAGE_FEED_CACHE) > 24:
             _STAGE_FEED_CACHE.clear()
         _STAGE_FEED_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, trimmed)

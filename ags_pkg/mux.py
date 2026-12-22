@@ -133,6 +133,8 @@ class BackgroundPromptManager:
         elif provider == "codex":
             cmd = [find_codex(), "exec", "resume", "--skip-git-repo-check"]
             cmd.extend([conversation_id, text])
+        elif provider == "pi":
+            cmd = [find_pi(), "--session", conversation_id, "-p", text]
         else:
             cmd = [find_agy(), "--conversation", conversation_id]
             for d in (extra_dirs or []):
@@ -181,6 +183,11 @@ class BackgroundPromptManager:
                 if d and os.path.isdir(d):
                     cmd.extend(["--add-dir", d])
             cmd.append(text)
+        elif provider == "pi":
+            cmd = [find_pi()]
+            if title and not title.lower().startswith("new "):
+                cmd.extend(["-n", title])
+            cmd.extend(["-p", text])
         else:
             bin_p = find_claude() if provider == "claude" else find_agy()
             cmd = [bin_p]
@@ -282,6 +289,12 @@ def find_codex() -> str:
     from .pty_daemon import _find_codex_bin
 
     return _find_codex_bin()
+
+
+def find_pi() -> str:
+    from .pty_daemon import _find_pi_bin
+
+    return _find_pi_bin()
 
 
 def _preferred_login_shell() -> str:
@@ -1230,6 +1243,47 @@ def list_live_sessions(force: bool = False) -> dict[str, LiveMuxSession]:
             elif live[cx_short].backend != "pty" and not live[cx_short].tty and tty_val:
                 live[cx_short].tty = tty_val
 
+    # 3c. Detect externally-opened Pi (`pi`) processes (`ps` args + open `~/.pi/agent/sessions/**/*.jsonl`)
+    for pid, cmd in pid_to_cmd.items():
+        if pid in managed_pids or "pty_daemon" in cmd or "tab_host" in cmd:
+            continue
+        if not re.search(r"(?:^|/|\s)pi(?:\s|$)|pi-coding-agent|coding-agent/dist/bundle/cli\.js", cmd):
+            continue
+        found_pi_cid = ""
+        m_pi = re.search(r"\b(?:--session|--session-id|--fork)\s+([^\s]+)", cmd)
+        if m_pi:
+            arg_s = m_pi.group(1).strip("'\"")
+            if arg_s.endswith(".jsonl") and os.path.isfile(arg_s):
+                from .pty_daemon import _parse_pi_session_header_fast
+
+                found_pi_cid, _ = _parse_pi_session_header_fast(Path(arg_s))
+            elif len(arg_s) >= 8:
+                found_pi_cid = arg_s
+        if not found_pi_cid:
+            from .pty_daemon import _list_open_files_for_pid, _parse_pi_session_header_fast
+
+            for p_str in _list_open_files_for_pid(pid, include_pgrp=False):
+                if p_str.endswith(".jsonl") and "sessions" in p_str:
+                    sid_p, _ = _parse_pi_session_header_fast(Path(p_str))
+                    if len(sid_p) >= 8:
+                        found_pi_cid = sid_p
+                        break
+        if found_pi_cid:
+            pi_short = short_session_key(found_pi_cid)
+            tty_val = pid_to_tty.get(pid, "")
+            if pi_short not in live:
+                live[pi_short] = LiveMuxSession(
+                    mux_name=f"pi:{pi_short}",
+                    short_id=pi_short,
+                    backend="pi",
+                    attached=True,
+                    pid=pid,
+                    tty=tty_val,
+                    full_id=found_pi_cid,
+                )
+            elif live[pi_short].backend != "pty" and not live[pi_short].tty and tty_val:
+                live[pi_short].tty = tty_val
+
     # 4. Also detect any tmux `agy-*` sessions if user runs tmux
     tmux_bin = find_tmux()
     if tmux_bin:
@@ -1434,7 +1488,7 @@ def _write_tab_launcher_script(
     bin_path = (
         find_claude()
         if provider == "claude"
-        else (find_codex() if provider == "codex" else find_agy())
+        else (find_codex() if provider == "codex" else (find_pi() if provider == "pi" else find_agy()))
     )
 
     if IS_WINDOWS:
@@ -2593,11 +2647,12 @@ def dispatch_prompt_or_answer(
             if proc.returncode == 0:
                 return True, f"Sent live to tmux ({live_sess.mux_name})"
 
-    # Case 3: Locked by a manual `agy`, `claude`, or `codex` window opened outside `ags` -> copy + bring window forward!
+    # Case 3: Locked by a manual `agy`, `claude`, `codex`, or `pi` window opened outside `ags` -> copy + bring window forward!
     if (
         (provider == "agy" and (is_conversation_flocked(conversation_id) or (live_sess and live_sess.backend == "agy")))
         or (provider == "claude" and live_sess is not None and live_sess.backend == "claude")
         or (provider == "codex" and live_sess is not None and live_sess.backend == "codex")
+        or (provider == "pi" and live_sess is not None and live_sess.backend == "pi")
     ):
         if copy_to_system_clipboard(clean):
             if live_sess and live_sess.tty:
@@ -2849,7 +2904,7 @@ def fork_session_into_pty(
 
     eff_target_prov = (
         target_provider
-        if target_provider in ("agy", "claude", "codex")
+        if target_provider in ("agy", "claude", "codex", "pi")
         else provider
     )
 
@@ -2922,6 +2977,27 @@ def fork_session_into_pty(
             cols=cols,
             rows=rows,
             fork_session=can_native_codex_fork,
+            key_override=fork_key,
+            parent_cid=parent_cid,
+        )
+    elif provider == "pi":
+        # `pi --fork <id|path>` natively clones the parent session tree into a new session in `ws`
+        # (including across isolated Git worktrees!) without disturbing the live parent session!
+        can_native_pi_fork = bool(
+            parent_cid and len(parent_cid) >= 8 and not parent_cid.startswith(("new", "frk"))
+        )
+        pi_prompt = initial_prompt if can_native_pi_fork else (
+            locked_agy_seed or initial_prompt or f"Forked from Pi session {parent_cid[:8]}."
+        )
+        ok, sock_or_err, _ = spawn_pty_daemon(
+            conversation_id=parent_cid if can_native_pi_fork else None,
+            title=title,
+            workspace=ws,
+            provider="pi",
+            initial_prompt=pi_prompt,
+            cols=cols,
+            rows=rows,
+            fork_session=can_native_pi_fork,
             key_override=fork_key,
             parent_cid=parent_cid,
         )

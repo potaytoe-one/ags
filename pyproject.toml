@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ags-tui"
-version = "1.2.0"
-description = "Zero-dependency 24-bit Truecolor terminal-in-terminal Mission Control for Antigravity (agy), Claude Code, and OpenAI Codex CLI on macOS, Linux, and Windows ConPTY (Python TUI + Go native PTY hot-path)"
+version = "1.3.0"
+description = "Zero-dependency 24-bit Truecolor terminal-in-terminal Mission Control for Antigravity (agy), Claude Code, OpenAI Codex, and Pi CLI on macOS, Linux, and Windows ConPTY (Python TUI + Go native PTY hot-path)"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
@@ -17,6 +17,7 @@ keywords = [
   "antigravity",
   "claude-code",
   "codex",
+  "pi-coding-agent",
   "ai-agents",
   "vt100",
   "conpty",

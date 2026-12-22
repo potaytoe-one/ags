@@ -559,7 +559,7 @@ def _filter_sessions(
             is_pinned_card = (s.pinned_slot >= 0) or (s.conversation_id in pinned_set)
             if is_pinned_card or not s.is_archived:
                 continue
-            if vs.provider_filter in ("agy", "claude", "codex") and s.provider != vs.provider_filter:
+            if vs.provider_filter in ("agy", "claude", "codex", "pi") and s.provider != vs.provider_filter:
                 continue
             if q:
                 hay = (
@@ -1745,7 +1745,7 @@ def run_tui(initial_view: str = "grid") -> int:
             set_toast(f"✗ Directory not found: {ws}", "err", 5.0)
             return
 
-        prov = vs.new_provider if vs.new_provider in ("agy", "claude", "codex") else "agy"
+        prov = vs.new_provider if vs.new_provider in ("agy", "claude", "codex", "pi") else "agy"
         label = custom_label.strip() or f"New {prov} Session"
         wt_note = ""
         if use_worktree:
@@ -1860,7 +1860,7 @@ def run_tui(initial_view: str = "grid") -> int:
 
         eff_target_prov = (
             target_provider
-            if target_provider in ("agy", "claude", "codex")
+            if target_provider in ("agy", "claude", "codex", "pi")
             else parent.provider
         )
         is_cross_prov = eff_target_prov != parent.provider
@@ -1894,7 +1894,7 @@ def run_tui(initial_view: str = "grid") -> int:
             seed_rec = next((s for s in all_sessions if s.conversation_id == eff_parent_cid), parent)
         agy_seed = (
             build_agy_fork_seed(seed_rec, extra_instruction=clean_task, target_provider=eff_target_prov)
-            if (is_cross_prov or parent.provider in ("agy", "codex"))
+            if (is_cross_prov or parent.provider in ("agy", "codex", "pi"))
             else ""
         )
 
@@ -2259,6 +2259,8 @@ def run_tui(initial_view: str = "grid") -> int:
                     rcmd = f"claude -r {cid_r}"
                 elif target_r.provider == "codex":
                     rcmd = f"codex resume {cid_r}"
+                elif target_r.provider == "pi":
+                    rcmd = f"pi --session {cid_r}"
                 else:
                     rcmd = f"/resume {cid_r}"
                 if _copy_to_clipboard(rcmd):
@@ -2273,7 +2275,7 @@ def run_tui(initial_view: str = "grid") -> int:
         elif action == "card_fork" and isinstance(payload, int) and 0 <= payload < len(visible):
             start_fork_modal(visible[payload], payload)
         elif action == "cycle_provider_filter":
-            order = ("all", "agy", "claude", "codex")
+            order = ("all", "agy", "claude", "codex", "pi")
             cur_pf = vs.provider_filter if vs.provider_filter in order else "all"
             vs.provider_filter = order[(order.index(cur_pf) + 1) % len(order)]
             vs.selected_idx = 0
@@ -2284,10 +2286,10 @@ def run_tui(initial_view: str = "grid") -> int:
             presets = (4, 6, 9, 12)
             cur_i = presets.index(vs.board_cards) if vs.board_cards in presets else 1
             set_board_zoom(presets[(cur_i + 1) % len(presets)])
-        elif action == "set_new_provider" and payload in ("agy", "claude", "codex"):
+        elif action == "set_new_provider" and payload in ("agy", "claude", "codex", "pi"):
             vs.new_provider = payload
             dirty = True
-        elif action == "set_fork_provider" and payload in ("agy", "claude", "codex"):
+        elif action == "set_fork_provider" and payload in ("agy", "claude", "codex", "pi"):
             vs.fork_provider = payload
             dirty = True
         elif action == "toggle_worktree":
@@ -3065,7 +3067,7 @@ def run_tui(initial_view: str = "grid") -> int:
                                 if hb.action == "modal_cancel":
                                     vs.input_mode = ""
                                     dirty = True
-                                elif hb.action == "set_fork_provider" and hb.payload in ("agy", "claude", "codex"):
+                                elif hb.action == "set_fork_provider" and hb.payload in ("agy", "claude", "codex", "pi"):
                                     vs.fork_provider = hb.payload
                                     dirty = True
                                 elif hb.action == "toggle_worktree":
@@ -3106,7 +3108,7 @@ def run_tui(initial_view: str = "grid") -> int:
                                 vs.fork_name_selected = False
                                 dirty = True
                             elif ev.key == "CTRL_G" and cur_target is not None:
-                                fp_order = ("agy", "claude", "codex")
+                                fp_order = ("agy", "claude", "codex", "pi")
                                 cur_fp = vs.fork_provider if vs.fork_provider in fp_order else cur_target.provider
                                 vs.fork_provider = fp_order[(fp_order.index(cur_fp) + 1) % len(fp_order)]
                                 dirty = True
@@ -3177,7 +3179,7 @@ def run_tui(initial_view: str = "grid") -> int:
                                     lbl, ws_d, prm, n_wt = vs.input_buf, vs.input_buf2, vs.input_buf3, vs.use_worktree
                                     vs.input_mode = ""
                                     do_create_new(lbl, ws_d, prm, in_detached_win=True, use_worktree=n_wt)
-                                elif hb.action == "set_new_provider" and hb.payload in ("agy", "claude", "codex"):
+                                elif hb.action == "set_new_provider" and hb.payload in ("agy", "claude", "codex", "pi"):
                                     vs.new_provider = hb.payload
                                     dirty = True
                             continue
@@ -3198,7 +3200,7 @@ def run_tui(initial_view: str = "grid") -> int:
                                 vs.input_mode = ""
                                 dirty = True
                             elif ev.key == "CTRL_G":
-                                np_order = ("agy", "claude", "codex")
+                                np_order = ("agy", "claude", "codex", "pi")
                                 cur_np = vs.new_provider if vs.new_provider in np_order else "agy"
                                 vs.new_provider = np_order[(np_order.index(cur_np) + 1) % len(np_order)]
                                 dirty = True

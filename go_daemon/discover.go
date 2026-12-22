@@ -55,6 +55,49 @@ func codexDataDir() string {
 	return expandHome(v)
 }
 
+func piSessionsDir() string {
+	if s := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_SESSION_DIR")); s != "" {
+		return expandHome(s)
+	}
+	base := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR"))
+	if base == "" {
+		base = "~/.pi/agent"
+	}
+	return filepath.Join(expandHome(base), "sessions")
+}
+
+func parsePiSessionHeader(path string) (string, string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", ""
+	}
+	defer f.Close()
+	buf := make([]byte, 2048)
+	n, _ := f.Read(buf)
+	if n > 0 {
+		line := string(buf[:n])
+		if nl := strings.IndexByte(line, '\n'); nl >= 0 {
+			line = line[:nl]
+		}
+		var hdr struct {
+			Type string `json:"type"`
+			ID   string `json:"id"`
+			Cwd  string `json:"cwd"`
+		}
+		if json.Unmarshal([]byte(strings.TrimSpace(line)), &hdr) == nil && hdr.Type == "session" && len(hdr.ID) >= 8 {
+			return strings.TrimSpace(hdr.ID), strings.TrimSpace(hdr.Cwd)
+		}
+	}
+	base := strings.TrimSuffix(filepath.Base(path), ".jsonl")
+	if idx := strings.IndexByte(base, '_'); idx > 0 && idx+1 < len(base) {
+		cand := strings.TrimSpace(base[idx+1:])
+		if len(cand) >= 8 {
+			return cand, ""
+		}
+	}
+	return "", ""
+}
+
 func listOpenFilesForPID(pid int, includePgrp bool) []string {
 	if pid <= 1 {
 		return nil
@@ -276,6 +319,90 @@ func discoverChildConversationID(childPID int, provider, excludeCID string, star
 							}
 						}
 					}
+				}
+			}
+		}
+		return ""
+	}
+
+	if provider == "pi" {
+		sRoot := piSessionsDir()
+		for _, pStr := range listOpenFilesForPID(childPID, true) {
+			if !strings.HasSuffix(pStr, ".jsonl") || !strings.Contains(pStr, "sessions") {
+				continue
+			}
+			sid, _ := parsePiSessionHeader(pStr)
+			if len(sid) >= 8 && sid != excludeCID {
+				return sid
+			}
+		}
+		if startedAt > 0 {
+			if st, err := os.Stat(sRoot); err == nil && st.IsDir() {
+				claimed := map[string]bool{}
+				tabsDir := filepath.Join(agyDataDir(), "ags_tabs")
+				myPID := os.Getpid()
+				if entries, err := os.ReadDir(tabsDir); err == nil {
+					for _, ent := range entries {
+						if !strings.HasSuffix(ent.Name(), ".json") {
+							continue
+						}
+						raw, err := os.ReadFile(filepath.Join(tabsDir, ent.Name()))
+						if err != nil {
+							continue
+						}
+						var md struct {
+							PID      int    `json:"pid"`
+							ChildPID int    `json:"child_pid"`
+							CID      string `json:"cid"`
+						}
+						if json.Unmarshal(raw, &md) == nil && md.PID != myPID && md.ChildPID != childPID {
+							oc := strings.TrimSpace(md.CID)
+							if len(oc) >= 8 {
+								claimed[oc] = true
+							}
+						}
+					}
+				}
+				wsNorm, _ := filepath.EvalSymlinks(workspace)
+				type candPi struct {
+					mt      float64
+					uid     string
+					sameCwd bool
+				}
+				var cands []candPi
+				_ = filepath.WalkDir(sRoot, func(path string, d fs.DirEntry, err error) error {
+					if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
+						return nil
+					}
+					info, err := d.Info()
+					if err != nil {
+						return nil
+					}
+					mt := float64(info.ModTime().UnixNano()) / 1e9
+					if mt < startedAt-2.0 {
+						return nil
+					}
+					sid, cwd := parsePiSessionHeader(path)
+					if len(sid) < 8 || sid == excludeCID || claimed[sid] {
+						return nil
+					}
+					sameCwd := true
+					if wsNorm != "" && cwd != "" {
+						if cwdNorm, err := filepath.EvalSymlinks(cwd); err == nil {
+							sameCwd = (cwdNorm == wsNorm)
+						}
+					}
+					cands = append(cands, candPi{mt: mt, uid: sid, sameCwd: sameCwd})
+					return nil
+				})
+				if len(cands) > 0 {
+					sort.Slice(cands, func(i, j int) bool {
+						if cands[i].sameCwd != cands[j].sameCwd {
+							return cands[i].sameCwd
+						}
+						return cands[i].mt > cands[j].mt
+					})
+					return cands[0].uid
 				}
 			}
 		}

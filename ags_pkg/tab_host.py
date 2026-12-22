@@ -40,6 +40,7 @@ TABS_DIR = AGY_DATA_DIR / "ags_tabs"
 DEFAULT_AGY_BIN = shutil.which("agy") or str(Path.home() / ".local" / "bin" / "agy")
 DEFAULT_CLAUDE_BIN = shutil.which("claude") or str(Path.home() / ".local" / "bin" / "claude")
 DEFAULT_CODEX_BIN = shutil.which("codex") or str(Path.home() / ".local" / "bin" / "codex")
+DEFAULT_PI_BIN = shutil.which("pi") or str(Path.home() / ".local" / "bin" / "pi")
 
 
 def _copy_winsize(src_fd: int, dst_fd: int) -> None:
@@ -181,6 +182,13 @@ def run_host(
                     cmd.extend(["--add-dir", d])
         if initial_prompt:
             cmd.append(initial_prompt)
+    elif provider == "pi":
+        if cid:
+            cmd.extend(["--session", cid])
+        elif title and not title.lower().startswith("new "):
+            cmd.extend(["-n", title])
+        if initial_prompt:
+            cmd.append(initial_prompt)
     else:
         if cid:
             cmd.extend(["--conversation", cid])
@@ -192,7 +200,7 @@ def run_host(
 
     # Set Terminal tab title cleanly via standard OSC 0 with clear provider prefix
     clean_title = (title or short_key).replace("\n", " ").replace("\r", " ")[:48]
-    prov_badge = provider if provider in ("claude", "codex") else "agy"
+    prov_badge = provider if provider in ("claude", "codex", "pi") else "agy"
     if sys.stdout.isatty():
         sys.stdout.write(f"\x1b]0;● {prov_badge} · {clean_title}\x07")
         sys.stdout.flush()
@@ -385,7 +393,7 @@ def run_host(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="ags native Terminal tab PTY host")
-    ap.add_argument("--provider", choices=("agy", "claude", "codex"), default="agy")
+    ap.add_argument("--provider", choices=("agy", "claude", "codex", "pi"), default="agy")
     ap.add_argument("--agy-bin", default="")
     ap.add_argument("--cid", default="")
     ap.add_argument("--key", required=True)
@@ -397,7 +405,11 @@ def main(argv: list[str] | None = None) -> int:
     default_bin = (
         DEFAULT_CLAUDE_BIN
         if args.provider == "claude"
-        else (DEFAULT_CODEX_BIN if args.provider == "codex" else DEFAULT_AGY_BIN)
+        else (
+            DEFAULT_CODEX_BIN
+            if args.provider == "codex"
+            else (DEFAULT_PI_BIN if args.provider == "pi" else DEFAULT_AGY_BIN)
+        )
     )
     bin_path = args.agy_bin or default_bin
     return run_host(

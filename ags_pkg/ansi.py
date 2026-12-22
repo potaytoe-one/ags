@@ -61,13 +61,15 @@ BORDER_IDLE_SEL = "#60a5fa"
 BG_CARD_IDLE = "#0c111a"
 BG_PILL_IDLE = "#10213d"
 
-# Distinct Provider Identity Colors (agy = Electric Aqua-Cyan, claude = Warm Terracotta, codex = Neon Amethyst)
+# Distinct Provider Identity Colors (agy = Electric Aqua-Cyan, claude = Warm Terracotta, codex = Neon Amethyst, pi = Phosphor Lime)
 FG_AGY = "#22d3ee"
 BG_PILL_AGY = "#0a252e"
 FG_CLAUDE = "#fb923c"
 BG_PILL_CLAUDE = "#331b0e"
 FG_CODEX = "#a78bfa"
 BG_PILL_CODEX = "#1f1638"
+FG_PI = "#a3e635"
+BG_PILL_PI = "#1a290b"
 
 BG_DIFF_ADD = "#11291d"
 FG_DIFF_ADD = "#4ade80"

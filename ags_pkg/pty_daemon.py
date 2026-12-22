@@ -67,6 +67,9 @@ CLAUDE_SESSIONS_DIR = CLAUDE_DATA_DIR / "sessions"
 CODEX_DATA_DIR = Path(
     os.path.expanduser(os.environ.get("CODEX_HOME", "~/.codex"))
 )
+PI_AGENT_DIR = Path(
+    os.path.expanduser(os.environ.get("PI_CODING_AGENT_DIR", "~/.pi/agent"))
+)
 PRESENCE_DIR = AGY_DATA_DIR / "presence"
 TABS_DIR = AGY_DATA_DIR / "ags_tabs"
 AGS_STATE_PATH = AGY_DATA_DIR / "ags_state.json"
@@ -74,6 +77,66 @@ AGS_STATE_PATH = AGY_DATA_DIR / "ags_state.json"
 _CODEX_ROLLOUT_UUID_RE = re.compile(
     r"rollout-.*?([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl$"
 )
+
+
+def _pi_sessions_dir() -> Path:
+    s_env = os.environ.get("PI_CODING_AGENT_SESSION_DIR", "").strip()
+    if s_env:
+        return Path(os.path.expanduser(s_env))
+    a_env = os.environ.get("PI_CODING_AGENT_DIR", "").strip()
+    base = Path(os.path.expanduser(a_env)) if a_env else PI_AGENT_DIR
+    return base / "sessions"
+
+
+def _parse_pi_session_header_fast(jpath: Path) -> tuple[str, str]:
+    try:
+        with jpath.open("rb") as fp:
+            first_ln = fp.readline(4096)
+        if first_ln:
+            hdr = json.loads(first_ln.decode("utf-8", errors="replace"))
+            if isinstance(hdr, dict) and hdr.get("type") == "session":
+                sid = str(hdr.get("id") or "").strip()
+                cwd = str(hdr.get("cwd") or "").strip()
+                if len(sid) >= 8:
+                    return sid, cwd
+    except (OSError, ValueError):
+        pass
+    stem = jpath.stem
+    if "_" in stem:
+        cand = stem.split("_", 1)[1].strip()
+        if len(cand) >= 8:
+            return cand, ""
+    return "", ""
+
+
+def _find_pi_bin() -> str:
+    env_bin = os.environ.get("PI_BIN", "").strip()
+    if env_bin and os.path.isfile(env_bin) and (IS_WINDOWS or os.access(env_bin, os.X_OK)):
+        return env_bin
+    found = shutil.which("pi")
+    if found:
+        return found
+    home = Path.home()
+    candidates = [
+        home / ".local" / "bin" / "pi",
+        Path("/opt/homebrew/bin/pi"),
+        Path("/usr/local/bin/pi"),
+        Path("/usr/bin/pi"),
+    ]
+    if IS_WINDOWS:
+        appdata = os.environ.get("APPDATA", "")
+        if appdata:
+            candidates.insert(0, Path(appdata) / "npm" / "pi.cmd")
+            candidates.insert(1, Path(appdata) / "npm" / "pi.exe")
+        candidates.append(home / ".local" / "bin" / "pi.exe")
+        candidates.append(home / ".local" / "bin" / "pi.cmd")
+    nvm_bins = sorted(home.glob(".nvm/versions/node/*/bin/pi"))
+    if nvm_bins:
+        candidates.append(nvm_bins[-1])
+    for cand in candidates:
+        if cand.is_file() and (IS_WINDOWS or os.access(cand, os.X_OK)):
+            return str(cand)
+    return str(home / ".local" / "bin" / "pi")
 
 
 def _find_codex_bin() -> str:
@@ -112,6 +175,7 @@ def _find_codex_bin() -> str:
 DEFAULT_AGY_BIN = shutil.which("agy") or str(Path.home() / ".local" / "bin" / "agy")
 DEFAULT_CLAUDE_BIN = shutil.which("claude") or str(Path.home() / ".local" / "bin" / "claude")
 DEFAULT_CODEX_BIN = _find_codex_bin()
+DEFAULT_PI_BIN = _find_pi_bin()
 
 _GO_DAEMON_CACHE: tuple[float, str] = (0.0, "")
 
@@ -495,6 +559,55 @@ def _discover_child_conversation_id(
                     return recent_rollouts[0][1]
         return ""
 
+    if provider == "pi":
+        pi_sdir = _pi_sessions_dir()
+        for p_str in _list_open_files_for_pid(child_pid, include_pgrp=True):
+            if p_str.endswith(".jsonl") and "sessions" in p_str:
+                sid_p, _ = _parse_pi_session_header_fast(Path(p_str))
+                if len(sid_p) >= 8 and sid_p != exclude_cid:
+                    return sid_p
+        if started_at > 0 and pi_sdir.is_dir():
+            claimed_pi: set[str] = set()
+            if TABS_DIR.is_dir():
+                my_pid = os.getpid()
+                try:
+                    for ent in os.scandir(TABS_DIR):
+                        if not ent.name.endswith(".json"):
+                            continue
+                        try:
+                            md_o = json.loads(Path(ent.path).read_text(encoding="utf-8"))
+                            if int(md_o.get("pid") or 0) != my_pid and int(md_o.get("child_pid") or 0) != child_pid:
+                                oc = str(md_o.get("cid") or "").strip()
+                                if len(oc) >= 8:
+                                    claimed_pi.add(oc)
+                        except (OSError, ValueError):
+                            continue
+                except OSError:
+                    pass
+            ws_norm = os.path.realpath(workspace) if workspace else ""
+            recent_pi: list[tuple[bool, float, str]] = []
+            try:
+                for jf in pi_sdir.rglob("*.jsonl"):
+                    try:
+                        mt = jf.stat().st_mtime
+                    except OSError:
+                        continue
+                    if mt < (started_at - 2.0):
+                        continue
+                    sid_p, cwd_p = _parse_pi_session_header_fast(jf)
+                    if len(sid_p) < 8 or sid_p == exclude_cid or sid_p in claimed_pi:
+                        continue
+                    same_ws = True
+                    if ws_norm and cwd_p:
+                        same_ws = os.path.realpath(cwd_p) == ws_norm
+                    recent_pi.append((same_ws, mt, sid_p))
+            except OSError:
+                pass
+            if recent_pi:
+                recent_pi.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                return recent_pi[0][2]
+        return ""
+
     # Fast per-PID open-file check (~0.2ms `/proc` on Linux, ~7ms `lsof` on macOS): strictly check
     # `/presence/<uuid>.lock` (the exclusive active conversation lock held by `agy` — never `/conversations/*.db`!)
     if PRESENCE_DIR.is_dir():
@@ -690,6 +803,17 @@ def run_daemon(
             for d in extra_dirs or []:
                 if d and os.path.isdir(d):
                     cmd.extend(["--add-dir", d])
+        if initial_prompt:
+            cmd.append(initial_prompt)
+    elif provider == "pi":
+        if cid and fork_session:
+            cmd.extend(["--fork", cid])
+            if title:
+                cmd.extend(["-n", title])
+        elif cid:
+            cmd.extend(["--session", cid])
+        elif title and not title.lower().startswith("new "):
+            cmd.extend(["-n", title])
         if initial_prompt:
             cmd.append(initial_prompt)
     else:
@@ -940,7 +1064,7 @@ def run_daemon(
                     last_in_ts = now_wall
 
             # Discover newly minted or `/resume`-switched conversation ID (~7ms probe)
-            probe_iv = 0.35 if not resolved_cid else (2.5 if provider in ("agy", "codex") else 999999.0)
+            probe_iv = 0.35 if not resolved_cid else (2.5 if provider in ("agy", "codex", "pi") else 999999.0)
             if (now_m - last_id_probe) >= probe_iv:
                 last_id_probe = now_m
                 found_id = _discover_child_conversation_id(
@@ -1370,7 +1494,7 @@ def run_attach_client(sock_path_str: str, title: str = "", provider: str = "agy"
         sys.stderr.write(f"ags: session socket unavailable ({exc})\n")
         return 1
 
-    prov_lbl = provider if provider in ("claude", "codex") else "agy"
+    prov_lbl = provider if provider in ("claude", "codex", "pi") else "agy"
     clean_t = (title or prov_lbl).replace("\n", " ").replace("\r", " ")[:54]
     write_stdout_bytes(stdout_fd, f"\x1b]0;● {prov_lbl} · {clean_t} (Ctrl+G to dock back into ags)\x07".encode("utf-8"))
 
@@ -1726,7 +1850,7 @@ class EmbeddedPtyClient:
         exp_c = (self._expected_cid or "").strip()
         exp_p = (self._expected_provider or "").strip()
         md = self._read_companion_json(target_path)
-        prov_v = (exp_p if exp_p in ("agy", "claude", "codex") else str(md.get("provider") or "agy").strip()) or "agy"
+        prov_v = (exp_p if exp_p in ("agy", "claude", "codex", "pi") else str(md.get("provider") or "agy").strip()) or "agy"
         cpid = int(md.get("child_pid") or 0)
         live_cid = self._probe_live_child_cid(cpid, prov_v, time.monotonic()) if cpid > 1 else ""
         if len(live_cid) >= 16:
@@ -1743,7 +1867,7 @@ class EmbeddedPtyClient:
         self._last_meta_check_mono = now_mono
         md = self._read_companion_json(self.sock_path)
         exp_p = (self._expected_provider or "").strip()
-        prov_v = (exp_p if exp_p in ("agy", "claude", "codex") else str(md.get("provider") or "agy").strip()) or "agy"
+        prov_v = (exp_p if exp_p in ("agy", "claude", "codex", "pi") else str(md.get("provider") or "agy").strip()) or "agy"
         cpid = int(md.get("child_pid") or 0) if md else 0
         live_cid = self._probe_live_child_cid(cpid, prov_v, now_mono) if cpid > 1 else ""
         exp_c = (self._expected_cid or "").strip()
@@ -2862,6 +2986,8 @@ def spawn_pty_daemon(
                 bin_path = found
     elif provider == "codex":
         bin_path = _find_codex_bin()
+    elif provider == "pi":
+        bin_path = _find_pi_bin()
     else:
         bin_path = DEFAULT_AGY_BIN
         if not os.path.isfile(bin_path):
@@ -2956,7 +3082,7 @@ def main(argv: list[str] | None = None) -> int:
 
     ps = sub.add_parser("serve")
     ps.add_argument("--bin", default=DEFAULT_AGY_BIN)
-    ps.add_argument("--provider", choices=("agy", "claude", "codex"), default="agy")
+    ps.add_argument("--provider", choices=("agy", "claude", "codex", "pi"), default="agy")
     ps.add_argument("--cid", default="")
     ps.add_argument("--key", required=True)
     ps.add_argument("--title", default="")

@@ -27,6 +27,7 @@ from .ansi import (
     FG_GOLD,
     FG_IDLE,
     FG_MUTED,
+    FG_PI,
     FG_RED,
     FG_SUB,
     FG_TEXT,
@@ -52,6 +53,7 @@ from .mux import (
     find_agy,
     find_claude,
     find_codex,
+    find_pi,
     fork_session_into_pty,
     format_prompt_with_attachments,
     kill_session,
@@ -88,7 +90,7 @@ def cmd_list(args: argparse.Namespace) -> int:
             ]
     if args.boot:
         sessions = [s for s in sessions if s.boot_enabled and not s.disabled]
-    if getattr(args, "provider", "all") in ("agy", "claude", "codex"):
+    if getattr(args, "provider", "all") in ("agy", "claude", "codex", "pi"):
         sessions = [s for s in sessions if s.provider == args.provider]
     if getattr(args, "questions", False):
         sessions = [s for s in sessions if s.pending_question and not s.disabled]
@@ -104,6 +106,7 @@ def cmd_list(args: argparse.Namespace) -> int:
     n_agy = sum(1 for s in sessions if s.provider == "agy")
     n_claude = sum(1 for s in sessions if s.provider == "claude")
     n_codex = sum(1 for s in sessions if s.provider == "codex")
+    n_pi = sum(1 for s in sessions if s.provider == "pi")
     n_busy = sum(1 for s in sessions if not s.disabled and s.session_state == "busy")
     n_done = sum(1 for s in sessions if not s.disabled and s.session_state == "completed")
     n_idle = sum(1 for s in sessions if not s.disabled and s.session_state == "idle")
@@ -121,6 +124,8 @@ def cmd_list(args: argparse.Namespace) -> int:
         + style(f"{n_claude} claude", fg=FG_CLAUDE, bold=True)
         + style(" · ", fg=FG_DIM)
         + style(f"{n_codex} codex", fg=FG_CODEX, bold=True)
+        + style(" · ", fg=FG_DIM)
+        + style(f"{n_pi} pi", fg=FG_PI, bold=True)
         + style(" · ", fg=FG_DIM)
         + style(f"✻ {n_busy} busy", fg=FG_BUSY, bold=True)
         + style(" · ", fg=FG_DIM)
@@ -183,7 +188,11 @@ def cmd_list(args: argparse.Namespace) -> int:
         prov_fg = (
             FG_DIM
             if dim
-            else (FG_CODEX if s.provider == "codex" else (FG_CLAUDE if s.provider == "claude" else FG_AGY))
+            else (
+                FG_PI
+                if s.provider == "pi"
+                else (FG_CODEX if s.provider == "codex" else (FG_CLAUDE if s.provider == "claude" else FG_AGY))
+            )
         )
         prov_col = style(_pad_display(s.provider, 6), fg=prov_fg, bold=not dim)
         cid_col = style(_pad_display(s.short_id, id_w), fg=FG_DIM if dim else FG_SUB)
@@ -463,6 +472,8 @@ def cmd_prompt(args: argparse.Namespace) -> int:
         cmd.extend(["-p", full_msg])
     elif target.provider == "codex":
         cmd = [find_codex(), "exec", "resume", "--skip-git-repo-check", cid, full_msg]
+    elif target.provider == "pi":
+        cmd = [find_pi(), "--session", cid, "-p", full_msg]
     else:
         cmd = [find_agy(), "--conversation", cid]
         for d in extra_dirs:
@@ -519,7 +530,7 @@ def build_parser() -> argparse.ArgumentParser:
         p_ls.add_argument("-n", "--limit", type=int, default=12, help="Number of sessions to display")
         p_ls.add_argument("-a", "--all", action="store_true", help="Include archived & closed sessions")
         p_ls.add_argument("--archived", action="store_true", help="Show ONLY archived (>72h inactive or killed) sessions")
-        p_ls.add_argument("--provider", choices=("all", "agy", "claude", "codex"), default="all", help="Filter by agent provider")
+        p_ls.add_argument("--provider", choices=("all", "agy", "claude", "codex", "pi"), default="all", help="Filter by agent provider")
         p_ls.add_argument("--boot", action="store_true", help="Only show ✦ boot-enabled sessions")
         p_ls.add_argument("-q", "--questions", action="store_true", help="Only show sessions asking a question")
         p_ls.add_argument("-v", "--verbose", action="store_true", help="Always show tool trace & last exchange")
@@ -578,9 +589,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ren.add_argument("target", help="Conversation ID prefix or title substring")
     p_ren.add_argument("title", nargs="+", help="New custom title for the chat")
 
-    p_frk = sub.add_parser("fork", help="Fork an agy, claude, or codex session (same or cross-provider!) without disturbing main chat")
+    p_frk = sub.add_parser("fork", help="Fork an agy, claude, codex, or pi session (same or cross-provider!) without disturbing main chat")
     p_frk.add_argument("target", nargs="+", help="Conversation ID prefix or title substring to fork")
-    p_frk.add_argument("--provider", choices=("", "agy", "claude", "codex"), default="", help="Optional target agent harness for cross-provider fork/handoff")
+    p_frk.add_argument("--provider", choices=("", "agy", "claude", "codex", "pi"), default="", help="Optional target agent harness for cross-provider fork/handoff")
     p_frk.add_argument("-t", "--title", default="", help="Custom title for the forked session")
     p_frk.add_argument("-p", "--prompt", default="", help="Optional initial instruction for the fork")
     p_frk.add_argument("-W", "--worktree", action="store_true", help="Isolate fork in a new Git worktree & branch")
@@ -588,9 +599,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_frk.add_argument("--docked", action="store_true", help="Keep the fork docked inside ags without popping an OS window")
     p_frk.add_argument("--here", action="store_true", help="Attach this current terminal directly to the new fork")
 
-    p_new = sub.add_parser("new", help="Start a brand-new agy, claude, or codex session in ags PTY / detached window")
+    p_new = sub.add_parser("new", help="Start a brand-new agy, claude, codex, or pi session in ags PTY / detached window")
     p_new.add_argument("title", nargs="*", help="Optional custom title for the new chat")
-    p_new.add_argument("--provider", choices=("agy", "claude", "codex"), default="agy", help="Agent harness (agy, claude, or codex)")
+    p_new.add_argument("--provider", choices=("agy", "claude", "codex", "pi"), default="agy", help="Agent harness (agy, claude, codex, or pi)")
     p_new.add_argument("-d", "--dir", default="", help="Workspace directory (defaults to current working directory)")
     p_new.add_argument("-p", "--prompt", default="", help="Optional initial prompt")
     p_new.add_argument("-W", "--worktree", action="store_true", help="Isolate session in a new Git worktree & branch")
@@ -682,7 +693,7 @@ def cmd_fork(args: argparse.Namespace) -> int:
     if target is None:
         print(style(f"✗ No session matching '{q}'", fg=FG_RED), file=sys.stderr)
         return 1
-    eff_prov = (args.provider or "").strip() if getattr(args, "provider", "") in ("agy", "claude", "codex") else target.provider
+    eff_prov = (args.provider or "").strip() if getattr(args, "provider", "") in ("agy", "claude", "codex", "pi") else target.provider
     is_cross = eff_prov != target.provider
     fork_lbl = (args.title or "").strip() or f"{target.title} (fork)"
     task_txt = (args.prompt or "").strip()
@@ -698,7 +709,7 @@ def cmd_fork(args: argparse.Namespace) -> int:
     prov_note = f" [{target.provider} → {eff_prov}]" if is_cross else ""
     seed = (
         build_agy_fork_seed(target, extra_instruction=task_txt, target_provider=eff_prov)
-        if (is_cross or target.provider in ("agy", "codex"))
+        if (is_cross or target.provider in ("agy", "codex", "pi"))
         else ""
     )
     open_win = (not getattr(args, "docked", False)) and (not getattr(args, "here", False))
@@ -738,7 +749,7 @@ def cmd_new(args: argparse.Namespace) -> int:
     if not os.path.isdir(ws):
         print(style(f"✗ Directory not found: {ws}", fg=FG_RED), file=sys.stderr)
         return 1
-    prov = args.provider if args.provider in ("agy", "claude", "codex") else "agy"
+    prov = args.provider if args.provider in ("agy", "claude", "codex", "pi") else "agy"
     label = " ".join(args.title or []).strip() or f"New {prov} Session"
     wt_note = ""
     if getattr(args, "worktree", False):

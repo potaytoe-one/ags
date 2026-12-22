@@ -478,7 +478,7 @@ def render_splash_draft(
         l1 = " VT100 ROM V2.4   SELF-TEST ... OK  "
         l2 = " SERIAL LINE .... 9600 8N1 · ONLINE "
         l3 = (
-            " AGENTS ......... agy claude codex  "
+            " AGENTS ...... agy claude codex pi  "
             if p_clamped >= 0.35
             else " AGENTS ......... PROBING BUS       "
         )
@@ -557,7 +557,7 @@ def render_splash_draft(
             (f"║  BASE MEMORY TEST : {ram_kb:05d}K {ram_ok}              ║", FG_BOLD),
             (f"║  CRT VIDEO        : 24-BIT COLOR      {step2}   ║", FG_TEXT),
             (f"║  KEYBOARD         : 101-KEY ENHANCED  {step2}   ║", FG_TEXT),
-            (f"║  AGENT BUS        : AGY CLAUDE CODEX  {step3}   ║", FG_CYAN),
+            (f"║  AGENT BUS        : AGY CLAUDE CODEX PI {step3} ║", FG_CYAN),
             ("║                                            ║", FG_MUTED),
             (f"║  BOOTING SYSTEM DISK A: ... {c_und}              ║", FG_EMERALD),
             ("╚════════════════════════════════════════════╝", FG_MUTED),

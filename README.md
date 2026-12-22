@@ -1,6 +1,6 @@
-# `ags` — Session Mission Control & Embedded Terminal for `agy` + `claude` + `codex`
+# `ags` — Session Mission Control & Embedded Terminal for `agy` + `claude` + `codex` + `pi`
 
-`ags` (**A**nti**g**ravity **S**essions) is a fast, zero-dependency, 24-bit Truecolor + mouse-enabled **Terminal-in-Terminal Mission Control** for orchestrating **Google Antigravity (`agy`)**, **Claude Code (`claude`)**, and **OpenAI Codex (`codex`)** CLI sessions on **macOS, Linux, Windows 10/11 (native ConPTY), and WSL2**.
+`ags` (**A**nti**g**ravity **S**essions) is a fast, zero-dependency, 24-bit Truecolor + mouse-enabled **Terminal-in-Terminal Mission Control** for orchestrating **Google Antigravity (`agy`)**, **Claude Code (`claude`)**, **OpenAI Codex (`codex`)**, and **Pi (`pi` — `@earendil-works/pi-coding-agent`, including local & self-hosted OpenAI-compatible GPU endpoints)** CLI sessions on **macOS, Linux, Windows 10/11 (native ConPTY), and WSL2**.
 
 Every active session runs inside a lightweight, detached background PTY / ConPTY daemon (**~3–4 MB RAM/session** via the compiled native Go hot-path engine `go_daemon/`, with seamless automatic fallback to the zero-dependency Python stdlib daemon on POSIX) — meaning **closing a Terminal tab, quitting `ags`, or accidentally closing a window never kills your running agent turns**.
 
@@ -8,16 +8,16 @@ Every active session runs inside a lightweight, detached background PTY / ConPTY
 
 ## Why `ags` Exists
 
-Agent CLIs (`agy`, `claude`, `codex`) give you raw speed, filesystem ground-level access, and keyboard fluency that bloated Electron IDEs cannot match — **until you try running 6 to 15 concurrent sessions across repositories.**
+Agent CLIs (`agy`, `claude`, `codex`, `pi`) give you raw speed, filesystem ground-level access, and keyboard fluency that bloated Electron IDEs cannot match — **until you try running 6 to 15 concurrent sessions across repositories.**
 
 `ags` was built out of daily frustration with real multi-agent CLI pain points and evolved directly from live daily-driver feature requests:
 
 1. **Lost Sessions, Flaky CLI State & Laptop Reboots:**
    - **The problem:** CLI sessions abruptly quit, vanish when a terminal window closes, or become painful to track down and resume after a crash or laptop shutdown.
-   - **How `ags` solves it:** Every session runs inside a persistent detached background PTY/ConPTY daemon (`ags-pty-daemon`) that survives closing `ags` or your terminal tab. Every session card and chat header carries a 1-click crash-proof `/resume <id>` (`claude -r <id>` / `codex resume <id>`) copy badge, and **`R` (`ags restore`)** wakes your entire pinned fleet straight back into live embedded terminals after a reboot.
+   - **How `ags` solves it:** Every session runs inside a persistent detached background PTY/ConPTY daemon (`ags-pty-daemon`) that survives closing `ags` or your terminal tab. Every session card and chat header carries a 1-click crash-proof `/resume <id>` (`claude -r <id>` / `codex resume <id>` / `pi --session <id>`) copy badge, and **`R` (`ags restore`)** wakes your entire pinned fleet straight back into live embedded terminals after a reboot.
 2. **Terminal Tab Chaos & Mismatched Windows:**
    - **The problem:** Once you have 10+ terminal tabs open, every tab looks identical — you forget which tab belongs to which repo, which agent asked a question 20 minutes ago, and which CLI harness is running where.
-   - **How `ags` solves it:** A fixed **Overview Bento Grid** with prominent custom titles, instant color-coded harness differentiation (**`agy`** cyan · **`claude`** terracotta · **`codex`** violet), **your last prompt (`>`)**, **the agent's latest reply**, and `@programmergrind`-inspired **live thinking progress (`✻`)** right on the card.
+   - **How `ags` solves it:** A fixed **Overview Bento Grid** with prominent custom titles, instant color-coded harness differentiation (**`agy`** cyan · **`claude`** terracotta · **`codex`** violet · **`pi`** phosphor-lime), **your last prompt (`>`)**, **the agent's latest reply**, and `@programmergrind`-inspired **live thinking progress (`✻`)** right on the card.
 3. **Status at a Glance (Zero Guesswork):**
    - **Amber / Orange (`✻ BUSY`):** Actively thinking, streaming, or executing tools.
    - **Green (`● COMPLETED`):** Finished a task (<24h) and waiting for your review (with optional `!` terminal bell or OS desktop alerts when background turns complete or ask a question).
@@ -27,7 +27,7 @@ Agent CLIs (`agy`, `claude`, `codex`) give you raw speed, filesystem ground-leve
    - Pressing **`Enter`** focuses the selected chat in **Highlight View** — a live, interactive embedded VT100/ConPTY terminal in the center (~75% width) flanked by a recency-sorted **Left Queue** (~25% width) + optional **`★ TOP`** starred slot.
    - **`Esc` stays 100% inside the agent** (closing `/usage` or cancelling a turn never kicks you back to the board; **`Ctrl+G`** returns to the Board), with smooth trackpad scrollback, drag-to-copy, `Cmd+V`/`Ctrl+V` paste, Finder/Explorer file attach (`Ctrl+A` or drag-and-drop), pop-out to a native OS terminal window (`Option+O` / `Alt+O`), and instant dock-back (`Ctrl+D`).
 5. **Non-Disruptive Forking, Cross-CLI Handoffs & Isolated Git Worktrees (`Ctrl+F`):**
-   - Branch an active conversation **without interrupting or restarting the main running chat**, optionally **hand off full conversation context across providers (`agy` ↔ `claude` ↔ `codex`)** when you hit rate limits or want a second model's take, and check **`☑ Isolated Git Worktree + Branch`** (`Ctrl+T`) so parallel forks edit sibling `<repo>-wt-<slug>` directories (`⎇ branch +NΔ`) without stomping on each other's files.
+   - Branch an active conversation **without interrupting or restarting the main running chat**, optionally **hand off full conversation context across providers (`agy` ↔ `claude` ↔ `codex` ↔ `pi`)** when you hit rate limits or want a second model's take (or hand off to a self-hosted GPU model via `pi`), and check **`☑ Isolated Git Worktree + Branch`** (`Ctrl+T`) so parallel forks edit sibling `<repo>-wt-<slug>` directories (`⎇ branch +NΔ`) without stomping on each other's files.
 
 ---
 
@@ -45,6 +45,7 @@ Agent CLIs (`agy`, `claude`, `codex`) give you raw speed, filesystem ground-leve
   - **`agy`** (Google Antigravity CLI)
   - **`claude`** (Anthropic Claude Code CLI)
   - **`codex`** (OpenAI Codex CLI — `npm install -g @openai/codex`)
+  - **`pi`** (Pi Coding Agent CLI — `npm install -g @earendil-works/pi-coding-agent`, supports cloud & local/self-hosted OpenAI-compatible models)
 
 ### Option A — 1-Command Global Install (`uv` or `pipx` — macOS, Linux & Windows)
 ```bash
@@ -174,7 +175,7 @@ Press **`Enter`** on any session card to open **Highlight View** (Apple Stage Ma
 | `d` | Kill & move session to Archive Vault (auto-prunes clean `ags` Git worktrees) |
 | `z` | Toggle Archive Vault view (`d` or `f` inside Archive restores to Board) |
 | `w` | Toggle showing / hiding closed historical sessions |
-| `g` | Cycle provider filter (`ALL` → `AGY` → `CLAUDE` → `CODEX`) |
+| `g` | Cycle provider filter (`ALL` → `AGY` → `CLAUDE` → `CODEX` → `PI`) |
 | `/` | Live search across titles, prompts, replies, repos, and conversation IDs |
 | `-` / `+` / `#` | Lock Board density to `4`, `6`, `9`, or `12` cards per screen |
 | `v` | Toggle Constellation topology view |
@@ -191,9 +192,9 @@ Everything in the TUI can also be scripted from the command line:
 ags                                                  # Launch interactive TUI Mission Control
 ags --view stage                                     # Launch directly into Highlight View
 ags list                                             # Print Truecolor summary table of active sessions
-ags list --provider codex --all                      # Filter by `agy`, `claude`, or `codex` (`--json` for JSON)
-ags new "Auth Refactor" --provider codex -W          # Spawn a new `agy`/`claude`/`codex` session (`-W` = Git worktree!)
-ags fork "Operator" --provider codex -W --docked     # Cross-fork an `agy`/`claude` chat into `codex` in a Git worktree!
+ags list --provider pi --all                         # Filter by `agy`, `claude`, `codex`, or `pi` (`--json` for JSON)
+ags new "Fast Local Refactor" --provider pi -W       # Spawn a new `agy`/`claude`/`codex`/`pi` session (`-W` = Git worktree!)
+ags fork "Operator" --provider pi -W --docked        # Cross-fork an `agy`/`claude`/`codex` chat into `pi` in a Git worktree!
 ags worktrees                                        # List all `ags` Git worktrees & dirty status (`--prune` cleans unused)
 ags star <id-or-title>                               # Pin a session to Highlight View's Top-Left `★ TOP` slot (`--clear` unstars)
 ags notify desktop                                   # Set background completion alerts (`bell`, `desktop`, or `off`)
@@ -220,7 +221,7 @@ All per-user runtime state stays strictly on your own machine outside the repo:
 - `~/.gemini/antigravity-cli/ags_tabs/` — Per-session background `pty_daemon` sockets (`<id>.sock`) & metadata (`<id>.json`)
 - `~/.gemini/antigravity-cli/ags_sounds/` — Locally synthesized 45 KB 8-bit chiptune startup `.wav` files
 
-*(Optional environment variable overrides: `AGY_DATA_DIR`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `CODEX_BIN`, `AGS_WORKSPACE`, `AGS_PTY_ENGINE=auto|python`.)*
+*(Optional environment variable overrides: `AGY_DATA_DIR`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `CODEX_BIN`, `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR`, `PI_BIN`, `AGS_WORKSPACE`, `AGS_PTY_ENGINE=auto|python`.)*
 
 ### Package Layout
 - `ags` — Executable CLI entrypoint
