@@ -198,6 +198,23 @@ def _parse_event_buffer(buf: str, allow_trailing_esc: bool) -> tuple[list[InputE
                 i += 6
                 continue
 
+            # Legacy X10 / VT200 mouse packet fallback: \x1b[M<cb><cx><cy>
+            if rem.startswith("\x1b[M"):
+                if len(rem) < 6:
+                    return events, rem
+                cb = ord(rem[3]) - 32
+                cx = max(0, ord(rem[4]) - 33)
+                cy = max(0, ord(rem[5]) - 33)
+                is_rel = (cb & 3) == 3 and (cb & 64) == 0
+                btn = (cb & ~3) if is_rel else cb
+                pressed = not is_rel
+                if (btn & 32) and events and events[-1].kind == "mouse" and (events[-1].btn & 32):
+                    events[-1] = InputEvent(kind="mouse", btn=btn, x=cx, y=cy, pressed=pressed)
+                else:
+                    events.append(InputEvent(kind="mouse", btn=btn, x=cx, y=cy, pressed=pressed))
+                i += 6
+                continue
+
             if _PARTIAL_CSI_RE.match(rem):
                 if len(rem) < 64:
                     return events, rem
@@ -1832,7 +1849,7 @@ def run_tui(initial_view: str = "grid") -> int:
             )
             vs.pty_mode = "pty"
         full_redraw = True
-        set_toast(f"▣ Started new embedded {prov} terminal '{label}'{wt_note} (^G Board · ⌥O Detach)", "ok", 4.0)
+        set_toast(f"▣ Started new embedded {prov} terminal '{label}'{wt_note} (^B Board · ⌥O Detach)", "ok", 4.0)
 
     def start_fork_modal(target: SessionRecord, idx: int | None = None) -> None:
         nonlocal dirty
@@ -1980,7 +1997,7 @@ def run_tui(initial_view: str = "grid") -> int:
             )
             vs.pty_mode = "pty"
         full_redraw = True
-        set_toast(f"├ Forked '{parent.title}' → '{clean_lbl}'{prov_note}{wt_note} (^G to return to Session Board)", "ok", 4.0)
+        set_toast(f"├ Forked '{parent.title}' → '{clean_lbl}'{prov_note}{wt_note} (^B to return to Session Board)", "ok", 4.0)
 
     def open_prompt_modal(target: SessionRecord, answer_mode: bool = False) -> None:
         nonlocal dirty
@@ -2333,7 +2350,7 @@ def run_tui(initial_view: str = "grid") -> int:
         elif action == "boot_restore":
             do_boot_restore()
         elif action == "new_session":
-            vs.input_mode = "new_name"
+            vs.input_mode = "new_provider"
             vs.input_buf = ""
             vs.input_buf2 = cur.workspace if cur else DEFAULT_WORKSPACE
             vs.input_buf3 = ""
@@ -2708,6 +2725,8 @@ def run_tui(initial_view: str = "grid") -> int:
                     ansi_bytes, prev_grid = last_canvas.render_ansi_diff_cells(
                         prev_grid, full=full_redraw, hw_cursor=hw_cur
                     )
+                    if full_redraw:
+                        ansi_bytes = b"\x1b[?2004h\x1b[?1000h\x1b[?1002h\x1b[?1006h" + ansi_bytes
                     _write_stdout_atomic(stdout_fd, ansi_bytes)
                     dirty = False
                     full_redraw = False
@@ -3060,69 +3079,101 @@ def run_tui(initial_view: str = "grid") -> int:
                         else:
                             continue
 
-                    if vs.input_mode in ("fork_name", "fork_prompt"):
-                        if ev.kind == "mouse" and ev.pressed and (ev.btn & 3) == 0 and last_canvas is not None:
+                    if vs.input_mode in ("fork_provider", "fork_name", "fork_prompt", "fork_worktree"):
+                        fork_fields = ("fork_provider", "fork_name", "fork_prompt", "fork_worktree")
+                        fp_order = ("agy", "claude", "codex", "pi")
+                        if ev.kind == "mouse" and ev.pressed and (ev.btn & 96) == 0 and (ev.btn & 3) == 0 and last_canvas is not None:
                             hb = last_canvas.hit_test(ev.x, ev.y)
                             if hb is not None:
                                 if hb.action == "modal_cancel":
                                     vs.input_mode = ""
+                                    vs.fork_name_selected = False
                                     dirty = True
-                                elif hb.action == "set_fork_provider" and hb.payload in ("agy", "claude", "codex", "pi"):
+                                elif hb.action == "set_fork_provider" and hb.payload in fp_order:
                                     vs.fork_provider = hb.payload
+                                    vs.input_mode = "fork_provider"
+                                    dirty = True
+                                elif hb.action == "focus_fork_field" and hb.payload in fork_fields:
+                                    if hb.payload != "fork_name":
+                                        vs.fork_name_selected = False
+                                    vs.input_mode = hb.payload
                                     dirty = True
                                 elif hb.action == "toggle_worktree":
                                     vs.use_worktree = not vs.use_worktree
+                                    vs.input_mode = "fork_worktree"
                                     dirty = True
                                 elif hb.action == "fork_submit_here" and cur_target is not None:
                                     f_lbl, f_prm, f_wt, f_pv = vs.input_buf, vs.input_buf2, vs.use_worktree, vs.fork_provider
                                     vs.input_mode = ""
+                                    vs.fork_name_selected = False
                                     do_fork_session(cur_target, f_lbl, f_prm, open_detached=False, use_worktree=f_wt, target_provider=f_pv)
                                 elif hb.action == "fork_submit_window" and cur_target is not None:
                                     f_lbl, f_prm, f_wt, f_pv = vs.input_buf, vs.input_buf2, vs.use_worktree, vs.fork_provider
                                     vs.input_mode = ""
+                                    vs.fork_name_selected = False
                                     do_fork_session(cur_target, f_lbl, f_prm, open_detached=True, use_worktree=f_wt, target_provider=f_pv)
                             continue
 
                         if ev.kind == "paste":
-                            if vs.input_mode == "fork_name":
+                            if vs.input_mode == "fork_prompt":
+                                vs.input_buf2 += ev.key
+                            else:
+                                vs.input_mode = "fork_name"
                                 if vs.fork_name_selected:
                                     vs.input_buf = ev.key
                                     vs.fork_name_selected = False
                                 else:
                                     vs.input_buf += ev.key
-                            else:
-                                vs.input_buf2 += ev.key
                             dirty = True
                             continue
 
                         if ev.kind == "key":
+                            cur_ffi = fork_fields.index(vs.input_mode)
+                            cur_fp = vs.fork_provider if vs.fork_provider in fp_order else (cur_target.provider if cur_target else "agy")
                             if ev.key == "ESC":
                                 vs.input_mode = ""
                                 vs.fork_name_selected = False
                                 dirty = True
-                            elif ev.key in ("TAB", "DOWN", "UP", "SHIFT_TAB"):
+                            elif ev.key in ("TAB", "DOWN"):
                                 vs.fork_name_selected = False
-                                vs.input_mode = "fork_prompt" if vs.input_mode == "fork_name" else "fork_name"
+                                vs.input_mode = fork_fields[(cur_ffi + 1) % len(fork_fields)]
                                 dirty = True
-                            elif ev.key in ("RIGHT", "END", "LEFT", "HOME") and vs.input_mode == "fork_name":
+                            elif ev.key in ("SHIFT_TAB", "UP"):
                                 vs.fork_name_selected = False
+                                vs.input_mode = fork_fields[(cur_ffi - 1) % len(fork_fields)]
                                 dirty = True
-                            elif ev.key == "CTRL_G" and cur_target is not None:
-                                fp_order = ("agy", "claude", "codex", "pi")
-                                cur_fp = vs.fork_provider if vs.fork_provider in fp_order else cur_target.provider
+                            elif ev.key in ("CTRL_N", "CTRL_G") and cur_target is not None:
                                 vs.fork_provider = fp_order[(fp_order.index(cur_fp) + 1) % len(fp_order)]
                                 dirty = True
                             elif ev.key == "CTRL_T":
                                 vs.use_worktree = not vs.use_worktree
                                 dirty = True
+                            elif vs.input_mode == "fork_provider" and ev.key in ("RIGHT", "LEFT", " ", "1", "2", "3", "4", "a", "A", "c", "C", "x", "X", "p", "P"):
+                                if ev.key in ("RIGHT", " "):
+                                    vs.fork_provider = fp_order[(fp_order.index(cur_fp) + 1) % len(fp_order)]
+                                elif ev.key == "LEFT":
+                                    vs.fork_provider = fp_order[(fp_order.index(cur_fp) - 1) % len(fp_order)]
+                                elif ev.key in ("1", "a", "A"):
+                                    vs.fork_provider = "agy"
+                                elif ev.key in ("2", "c", "C"):
+                                    vs.fork_provider = "claude"
+                                elif ev.key in ("3", "x", "X"):
+                                    vs.fork_provider = "codex"
+                                elif ev.key in ("4", "p", "P"):
+                                    vs.fork_provider = "pi"
+                                dirty = True
+                            elif vs.input_mode == "fork_worktree" and ev.key in (" ", "LEFT", "RIGHT"):
+                                vs.use_worktree = not vs.use_worktree
+                                dirty = True
+                            elif ev.key in ("RIGHT", "END", "LEFT", "HOME") and vs.input_mode == "fork_name":
+                                vs.fork_name_selected = False
+                                dirty = True
                             elif ev.key == "ENTER" and cur_target is not None:
-                                # Default Enter opens the renamed fork docked directly inside ags!
                                 f_lbl, f_prm, f_wt, f_pv = vs.input_buf, vs.input_buf2, vs.use_worktree, vs.fork_provider
                                 vs.input_mode = ""
                                 vs.fork_name_selected = False
                                 do_fork_session(cur_target, f_lbl, f_prm, open_detached=False, use_worktree=f_wt, target_provider=f_pv)
                             elif ev.key in ("CTRL_E", "OPT_O", "CTRL_O", "CTRL_B") and cur_target is not None:
-                                # Ctrl+E (or Option+O) opens the fork in a new Terminal window + inside ags!
                                 f_lbl, f_prm, f_wt, f_pv = vs.input_buf, vs.input_buf2, vs.use_worktree, vs.fork_provider
                                 vs.input_mode = ""
                                 vs.fork_name_selected = False
@@ -3131,24 +3182,24 @@ def run_tui(initial_view: str = "grid") -> int:
                                 if vs.input_mode == "fork_name":
                                     vs.input_buf = ""
                                     vs.fork_name_selected = False
-                                else:
+                                elif vs.input_mode == "fork_prompt":
                                     vs.input_buf2 = ""
                                 dirty = True
                             elif ev.key == "CTRL_W":
                                 if vs.input_mode == "fork_name":
                                     vs.input_buf = "" if vs.fork_name_selected else _delete_prev_word(vs.input_buf)
                                     vs.fork_name_selected = False
-                                else:
+                                elif vs.input_mode == "fork_prompt":
                                     vs.input_buf2 = _delete_prev_word(vs.input_buf2)
                                 dirty = True
                             elif ev.key == "BACKSPACE":
                                 if vs.input_mode == "fork_name":
                                     vs.input_buf = "" if vs.fork_name_selected else vs.input_buf[:-1]
                                     vs.fork_name_selected = False
-                                else:
+                                elif vs.input_mode == "fork_prompt":
                                     vs.input_buf2 = vs.input_buf2[:-1]
                                 dirty = True
-                            elif len(ev.key) == 1:
+                            elif len(ev.key) == 1 and vs.input_mode in ("fork_name", "fork_prompt"):
                                 if vs.input_mode == "fork_name":
                                     if vs.fork_name_selected:
                                         vs.input_buf = ev.key
@@ -3160,9 +3211,10 @@ def run_tui(initial_view: str = "grid") -> int:
                                 dirty = True
                         continue
 
-                    if vs.input_mode in ("new_name", "new_ws", "new_prompt"):
-                        fields_order = ("new_name", "new_ws", "new_prompt")
-                        if ev.kind == "mouse" and ev.pressed and (ev.btn & 3) == 0 and last_canvas is not None:
+                    if vs.input_mode in ("new_provider", "new_name", "new_ws", "new_prompt", "new_worktree"):
+                        fields_order = ("new_provider", "new_name", "new_ws", "new_prompt", "new_worktree")
+                        np_order = ("agy", "claude", "codex", "pi")
+                        if ev.kind == "mouse" and ev.pressed and (ev.btn & 96) == 0 and (ev.btn & 3) == 0 and last_canvas is not None:
                             hb = last_canvas.hit_test(ev.x, ev.y)
                             if hb is not None:
                                 if hb.action == "modal_cancel":
@@ -3170,6 +3222,10 @@ def run_tui(initial_view: str = "grid") -> int:
                                     dirty = True
                                 elif hb.action == "toggle_worktree":
                                     vs.use_worktree = not vs.use_worktree
+                                    vs.input_mode = "new_worktree"
+                                    dirty = True
+                                elif hb.action == "focus_new_field" and hb.payload in fields_order:
+                                    vs.input_mode = hb.payload
                                     dirty = True
                                 elif hb.action == "new_submit_tab":
                                     lbl, ws_d, prm, n_wt = vs.input_buf, vs.input_buf2, vs.input_buf3, vs.use_worktree
@@ -3179,32 +3235,50 @@ def run_tui(initial_view: str = "grid") -> int:
                                     lbl, ws_d, prm, n_wt = vs.input_buf, vs.input_buf2, vs.input_buf3, vs.use_worktree
                                     vs.input_mode = ""
                                     do_create_new(lbl, ws_d, prm, in_detached_win=True, use_worktree=n_wt)
-                                elif hb.action == "set_new_provider" and hb.payload in ("agy", "claude", "codex", "pi"):
+                                elif hb.action == "set_new_provider" and hb.payload in np_order:
                                     vs.new_provider = hb.payload
+                                    vs.input_mode = "new_provider"
                                     dirty = True
                             continue
 
                         if ev.kind == "paste":
-                            if vs.input_mode == "new_name":
-                                vs.input_buf += ev.key
-                            elif vs.input_mode == "new_ws":
+                            if vs.input_mode == "new_ws":
                                 vs.input_buf2 += ev.key
-                            else:
+                            elif vs.input_mode == "new_prompt":
                                 vs.input_buf3 += ev.key
+                            else:
+                                vs.input_mode = "new_name"
+                                vs.input_buf += ev.key
                             dirty = True
                             continue
 
                         if ev.kind == "key":
                             cur_fi = fields_order.index(vs.input_mode)
+                            cur_np = vs.new_provider if vs.new_provider in np_order else "agy"
                             if ev.key == "ESC":
                                 vs.input_mode = ""
                                 dirty = True
-                            elif ev.key == "CTRL_G":
-                                np_order = ("agy", "claude", "codex", "pi")
-                                cur_np = vs.new_provider if vs.new_provider in np_order else "agy"
+                            elif ev.key in ("CTRL_N", "CTRL_G"):
                                 vs.new_provider = np_order[(np_order.index(cur_np) + 1) % len(np_order)]
                                 dirty = True
                             elif ev.key == "CTRL_T":
+                                vs.use_worktree = not vs.use_worktree
+                                dirty = True
+                            elif vs.input_mode == "new_provider" and ev.key in ("RIGHT", "LEFT", " ", "1", "2", "3", "4", "a", "A", "c", "C", "x", "X", "p", "P"):
+                                if ev.key in ("RIGHT", " "):
+                                    vs.new_provider = np_order[(np_order.index(cur_np) + 1) % len(np_order)]
+                                elif ev.key == "LEFT":
+                                    vs.new_provider = np_order[(np_order.index(cur_np) - 1) % len(np_order)]
+                                elif ev.key in ("1", "a", "A"):
+                                    vs.new_provider = "agy"
+                                elif ev.key in ("2", "c", "C"):
+                                    vs.new_provider = "claude"
+                                elif ev.key in ("3", "x", "X"):
+                                    vs.new_provider = "codex"
+                                elif ev.key in ("4", "p", "P"):
+                                    vs.new_provider = "pi"
+                                dirty = True
+                            elif vs.input_mode == "new_worktree" and ev.key in (" ", "LEFT", "RIGHT"):
                                 vs.use_worktree = not vs.use_worktree
                                 dirty = True
                             elif ev.key in ("TAB", "DOWN"):
@@ -3213,18 +3287,18 @@ def run_tui(initial_view: str = "grid") -> int:
                                     if ac != vs.input_buf2:
                                         vs.input_buf2 = ac
                                     else:
-                                        vs.input_mode = fields_order[(cur_fi + 1) % 3]
+                                        vs.input_mode = fields_order[(cur_fi + 1) % len(fields_order)]
                                 else:
-                                    vs.input_mode = fields_order[(cur_fi + 1) % 3]
+                                    vs.input_mode = fields_order[(cur_fi + 1) % len(fields_order)]
                                 dirty = True
                             elif ev.key in ("SHIFT_TAB", "UP"):
-                                vs.input_mode = fields_order[(cur_fi - 1) % 3]
+                                vs.input_mode = fields_order[(cur_fi - 1) % len(fields_order)]
                                 dirty = True
                             elif ev.key == "ENTER":
                                 lbl, ws_d, prm, n_wt = vs.input_buf, vs.input_buf2, vs.input_buf3, vs.use_worktree
                                 vs.input_mode = ""
                                 do_create_new(lbl, ws_d, prm, in_detached_win=False, use_worktree=n_wt)
-                            elif ev.key in ("CTRL_B", "OPT_O", "CTRL_O"):
+                            elif ev.key in ("CTRL_E", "CTRL_B", "OPT_O", "CTRL_O"):
                                 lbl, ws_d, prm, n_wt = vs.input_buf, vs.input_buf2, vs.input_buf3, vs.use_worktree
                                 vs.input_mode = ""
                                 do_create_new(lbl, ws_d, prm, in_detached_win=True, use_worktree=n_wt)
@@ -3233,7 +3307,7 @@ def run_tui(initial_view: str = "grid") -> int:
                                     vs.input_buf = ""
                                 elif vs.input_mode == "new_ws":
                                     vs.input_buf2 = ""
-                                else:
+                                elif vs.input_mode == "new_prompt":
                                     vs.input_buf3 = ""
                                 dirty = True
                             elif ev.key == "CTRL_W":
@@ -3241,7 +3315,7 @@ def run_tui(initial_view: str = "grid") -> int:
                                     vs.input_buf = _delete_prev_word(vs.input_buf)
                                 elif vs.input_mode == "new_ws":
                                     vs.input_buf2 = _delete_prev_word(vs.input_buf2)
-                                else:
+                                elif vs.input_mode == "new_prompt":
                                     vs.input_buf3 = _delete_prev_word(vs.input_buf3)
                                 dirty = True
                             elif ev.key == "BACKSPACE":
@@ -3249,10 +3323,10 @@ def run_tui(initial_view: str = "grid") -> int:
                                     vs.input_buf = vs.input_buf[:-1]
                                 elif vs.input_mode == "new_ws":
                                     vs.input_buf2 = vs.input_buf2[:-1]
-                                else:
+                                elif vs.input_mode == "new_prompt":
                                     vs.input_buf3 = vs.input_buf3[:-1]
                                 dirty = True
-                            elif len(ev.key) == 1:
+                            elif len(ev.key) == 1 and vs.input_mode in ("new_name", "new_ws", "new_prompt"):
                                 if vs.input_mode == "new_name":
                                     vs.input_buf += ev.key
                                 elif vs.input_mode == "new_ws":
@@ -3537,12 +3611,12 @@ def run_tui(initial_view: str = "grid") -> int:
                                         # accidental `^D` presses from shutting down a live agy/claude session!
                                         if pty_unsubmitted_chars == 0 and (time.monotonic() - last_dock_mono) >= 1.8:
                                             set_toast(
-                                                "▣ Already docked & live in ags (^G Board · ⌥O Pop Out)",
+                                                "▣ Already docked & live in ags (^B Board · ⌥O Pop Out)",
                                                 "ok",
                                                 2.2,
                                             )
                                         continue
-                                if k in ("CTRL_G", "CTRL_RBRACKET"):
+                                if k in ("CTRL_B", "CTRL_G", "CTRL_RBRACKET"):
                                     exit_stage(visible)
                                 elif k == "PREV_SESSION":
                                     if len(visible) > 1:
@@ -3722,7 +3796,7 @@ def run_tui(initial_view: str = "grid") -> int:
                                 if (cur_target and cur_target.pending_question and not cur_target.disabled)
                                 else []
                             )
-                            if k in ("ESC", "CTRL_G", "CTRL_RBRACKET"):
+                            if k in ("ESC", "CTRL_B", "CTRL_G", "CTRL_RBRACKET"):
                                 exit_stage(visible)
                             elif k == "PREV_SESSION":
                                 if len(visible) > 1:

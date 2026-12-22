@@ -123,7 +123,7 @@ class ViewState:
     only_questions: bool = False
     only_open_windows: bool = True
     search_query: str = ""
-    input_mode: str = ""  # "" | "search" | "rename" | "fork_name" | "fork_prompt" | "new_name" | "new_ws" | "new_prompt" | "prompt" | "answer" | "attach" | "help"
+    input_mode: str = ""  # "" | "search" | "rename" | "fork_provider" | "fork_name" | "fork_prompt" | "fork_worktree" | "new_provider" | "new_name" | "new_ws" | "new_prompt" | "new_worktree" | "prompt" | "answer" | "attach" | "help"
     rename_cid: str = ""
     input_buf: str = ""
     input_buf2: str = ""
@@ -605,7 +605,7 @@ def _draw_top_bars(
             else " ◈ PIN (^P) "
         )
         pills = [
-            (" ← BOARD (^G) ", FG_BOLD, BG_PILL_CORAL, True, "exit_stage"),
+            (" ← BOARD (^B) ", FG_BOLD, BG_PILL_CORAL, True, "exit_stage"),
             (" + NEW (^T) ", FG_EMERALD, BG_PILL_COMPLETED, True, "new_session"),
             (" ◀ PREV (⌃↑) ", FG_TEXT, BG_PILL_ACTIVE, True, "stage_prev_session"),
             (f" {pos_lbl} ▶ (⌃↓) ", FG_TEXT, BG_PILL_ACTIVE, True, "stage_next_session"),
@@ -2075,14 +2075,14 @@ def _render_stage_manager_body(
         else:
             btn_dock = ""
             btn_win = " ↗ Window (⌥O) "
-        btn_min = " ← Board (^G) "
+        btn_min = " ← Board (^B) "
     else:
         btn_zoom = " ↗ ^E "
         btn_frk = " ├ ^F "
         btn_att = " + ^A "
         btn_dock = " ↓ ^D " if (is_popped_out or is_external_win) else ""
         btn_win = " ↗ ⌥O "
-        btn_min = " ← ^G "
+        btn_min = " ← ^B "
     btns_w = (
         str_width(btn_zoom)
         + str_width(btn_frk)
@@ -2213,7 +2213,7 @@ def _render_stage_manager_body(
                 max_w=max(10, stage_w - 6),
             )
         else:
-            leg = " ^G Board · ⌃↑/↓ Switch Chat · Drag or ^Y Copy · ⌘V/^V Paste · ^E Zoom · ⌥O Win "
+            leg = " ^B Board · ⌃↑/↓ Switch Chat · Drag or ^Y Copy · ⌘V/^V Paste · ^E Zoom · ⌥O Win "
             lw = str_width(leg)
             if stage_w > lw + 4:
                 canvas.put_text(stage_x + (stage_w - lw) // 2, bot_y, leg, max_w=lw, fg=FG_MUTED, bg=BG_CARD_SEL)
@@ -2350,7 +2350,7 @@ def _render_stage_manager_body(
         )
         canvas.put_text(ix + pw, input_y0, placeholder, max_w=iw - pw, fg=FG_DIM, bg=BG_CANVAS)
 
-    hint = "^D: embed live terminal in ags · ⌥O: external window · ^E: full zoom · ^F: fork · ^G / Esc: board"
+    hint = "^D: embed live terminal in ags · ⌥O: external window · ^E: full zoom · ^F: fork · ^B / Esc: board"
     canvas.put_text(ix, footer_hint_y, hint, max_w=iw, fg=FG_MUTED, bg=BG_CARD_SEL)
 
 
@@ -2373,10 +2373,10 @@ def _draw_modal_overlay(canvas: Canvas, vs: ViewState, active_session: SessionRe
             bg=BG_MODAL,
         )
 
-    elif vs.input_mode in ("fork_name", "fork_prompt") and active_session is not None:
+    elif vs.input_mode in ("fork_provider", "fork_name", "fork_prompt", "fork_worktree") and active_session is not None:
         s = active_session
-        mw = min(86, w - 6)
-        mh = 15
+        mw = min(88, w - 4)
+        mh = 16
         mx = (w - mw) // 2
         my = max(1, (h - mh) // 2)
         eff_fp = vs.fork_provider if vs.fork_provider in ("agy", "claude", "codex", "pi") else s.provider
@@ -2397,81 +2397,69 @@ def _draw_modal_overlay(canvas: Canvas, vs: ViewState, active_session: SessionRe
             )
         )
         hdr_verb = (
-            f" ├ CROSS-FORK {s.provider.upper()} → {eff_fp.upper()} (MAIN CHAT UNDISTURBED) "
+            f" ├ CROSS-FORK {s.provider.upper()} → [{eff_fp.upper()}] (MAIN CHAT UNDISTURBED) "
             if is_cross_fp
-            else f" ├ FORK {s.provider.upper()} SESSION (MAIN CHAT UNDISTURBED) "
+            else f" ├ FORK [{eff_fp.upper()}] SESSION (MAIN CHAT UNDISTURBED) "
         )
-        canvas.draw_box(mx, my, mw, mh, border_fg=dst_fg if is_cross_fp else FG_GOLD, bg=BG_MODAL, bold_border=True)
+        canvas.draw_box(mx, my, mw, mh, border_fg=dst_fg, bg=BG_MODAL, bold_border=True)
         canvas.put_text(
             mx + 2,
             my,
             hdr_verb,
             max_w=mw - 4,
-            fg=dst_fg if is_cross_fp else FG_GOLD,
+            fg=dst_fg,
             bg=BG_MODAL,
             bold=True,
         )
+        f0 = vs.input_mode == "fork_provider"
         f1 = vs.input_mode == "fork_name"
         f2 = vs.input_mode == "fork_prompt"
+        f3 = vs.input_mode == "fork_worktree"
         canvas.put_text(
             mx + 2,
             my + 2,
-            f"Source     : {s.title[:26]} ({s.short_id}) · {fork_mech}",
+            f"  Source     : {s.title[:26]} ({s.short_id}) · {fork_mech}",
             max_w=mw - 4,
             fg=src_fg,
             bg=BG_MODAL,
             bold=True,
         )
         px = mx + 2
-        px += canvas.put_text(px, my + 4, "Target CLI : ", fg=FG_SUB, bg=BG_MODAL)
-        px += canvas.draw_pill(
+        px += canvas.put_text(
             px,
             my + 4,
-            " ● agy ",
-            fg=FG_AGY,
-            bg=BG_PILL_AGY if eff_fp == "agy" else BG_PILL,
-            bold=(eff_fp == "agy"),
-            action="set_fork_provider",
-            payload="agy",
+            "▸ Target CLI : " if f0 else "  Target CLI : ",
+            fg=FG_GOLD if f0 else FG_SUB,
+            bg=BG_MODAL,
+            bold=f0,
         )
-        px += 1
-        px += canvas.draw_pill(
+        for idx_p, (p_id, p_col) in enumerate((("agy", FG_AGY), ("claude", FG_CLAUDE), ("codex", FG_CODEX), ("pi", FG_PI)), start=1):
+            sel_p = eff_fp == p_id
+            lbl_p = f" ▶ [● {idx_p}:{p_id.upper()}] " if sel_p else f" ○ {idx_p}:{p_id} "
+            px += canvas.draw_pill(
+                px,
+                my + 4,
+                lbl_p,
+                fg="#06090d" if sel_p else FG_MUTED,
+                bg=p_col if sel_p else BG_CANVAS,
+                bold=sel_p,
+                action="set_fork_provider",
+                payload=p_id,
+            )
+            px += 1
+        canvas.put_text(
             px,
             my + 4,
-            " ● claude ",
-            fg=FG_CLAUDE,
-            bg=BG_PILL_CLAUDE if eff_fp == "claude" else BG_PILL,
-            bold=(eff_fp == "claude"),
-            action="set_fork_provider",
-            payload="claude",
+            "←/→" if f0 else "^N",
+            max_w=max(1, mw - (px - mx) - 2),
+            fg=FG_GOLD if f0 else FG_MUTED,
+            bg=BG_MODAL,
+            bold=f0,
         )
-        px += 1
-        px += canvas.draw_pill(
-            px,
-            my + 4,
-            " ● codex ",
-            fg=FG_CODEX,
-            bg=BG_PILL_CODEX if eff_fp == "codex" else BG_PILL,
-            bold=(eff_fp == "codex"),
-            action="set_fork_provider",
-            payload="codex",
-        )
-        px += 1
-        px += canvas.draw_pill(
-            px,
-            my + 4,
-            " ● pi ",
-            fg=FG_PI,
-            bg=BG_PILL_PI if eff_fp == "pi" else BG_PILL,
-            bold=(eff_fp == "pi"),
-            action="set_fork_provider",
-            payload="pi",
-        )
-        canvas.put_text(px + 2, my + 4, "(^G cross-fork)", max_w=max(1, mw - (px - mx) - 4), fg=FG_MUTED, bg=BG_MODAL)
 
         if f1 and vs.fork_name_selected and vs.input_buf:
             nx = mx + 2
-            nx += canvas.put_text(nx, my + 6, "Fork Name  : ", fg=FG_BOLD, bg=BG_MODAL, bold=True)
+            nx += canvas.put_text(nx, my + 6, "▸ Fork Name  : ", fg=FG_GOLD, bg=BG_MODAL, bold=True)
             nx += canvas.draw_pill(
                 nx,
                 my + 6,
@@ -2479,13 +2467,13 @@ def _draw_modal_overlay(canvas: Canvas, vs: ViewState, active_session: SessionRe
                 fg=FG_BOLD,
                 bg=BG_PILL_IDLE,
                 bold=True,
-                max_w=max(8, mw - (nx - mx) - 24),
+                max_w=max(8, mw - (nx - mx) - 22),
             )
             if mw - (nx - mx) > 16:
                 canvas.put_text(
                     nx + 1,
                     my + 6,
-                    "(type to rename)",
+                    "(type to rename · ↑ Target CLI)",
                     max_w=mw - (nx - mx) - 3,
                     fg=FG_MUTED,
                     bg=BG_MODAL,
@@ -2494,156 +2482,230 @@ def _draw_modal_overlay(canvas: Canvas, vs: ViewState, active_session: SessionRe
             canvas.put_text(
                 mx + 2,
                 my + 6,
-                f"Fork Name  : {vs.input_buf}{'█' if f1 else ''}",
+                f"{'▸' if f1 else ' '} Fork Name  : {vs.input_buf}{'█' if f1 else ''}",
                 max_w=mw - 4,
                 fg=FG_BOLD if f1 else FG_SUB,
                 bg=BG_MODAL,
                 bold=f1,
             )
+        canvas.register_hitbox(mx + 2, my + 6, mx + mw - 3, my + 6, "focus_fork_field", "fork_name")
+
         canvas.put_text(
             mx + 2,
             my + 8,
-            f"First Task : {vs.input_buf2}{'█' if f2 else ''}" if (f2 or vs.input_buf2) else "First Task : (optional — Tab to add an initial prompt, or leave blank)",
+            f"{'▸' if f2 else ' '} First Task : {vs.input_buf2}{'█' if f2 else ''}"
+            if (f2 or vs.input_buf2)
+            else "  First Task : (optional — ↓/Tab to add an initial prompt, or leave blank)",
             max_w=mw - 4,
             fg=FG_CYAN if f2 else FG_MUTED,
             bg=BG_MODAL,
             bold=f2,
         )
+        canvas.register_hitbox(mx + 2, my + 8, mx + mw - 3, my + 8, "focus_fork_field", "fork_prompt")
+
         wx = mx + 2
-        wx += canvas.put_text(wx, my + 10, "Isolation  : ", fg=FG_SUB, bg=BG_MODAL)
+        wx += canvas.put_text(
+            wx,
+            my + 10,
+            "▸ Isolation  : " if f3 else "  Isolation  : ",
+            fg=FG_GOLD if f3 else FG_SUB,
+            bg=BG_MODAL,
+            bold=f3,
+        )
         wt_lbl = (
-            " ☑ Isolated Git Worktree + Branch (^T) "
+            " ☑ Isolated Git Worktree + Branch (Space/^T) "
             if vs.use_worktree
-            else " ☐ Same Workspace Folder (^T for Git Worktree) "
+            else " ☐ Same Workspace Folder (Space/^T for Git Worktree) "
         )
         canvas.draw_pill(
             wx,
             my + 10,
             wt_lbl,
-            fg=FG_EMERALD if vs.use_worktree else FG_SUB,
-            bg=BG_PILL_COMPLETED if vs.use_worktree else BG_PILL,
-            bold=vs.use_worktree,
+            fg=FG_EMERALD if vs.use_worktree else (FG_BOLD if f3 else FG_SUB),
+            bg=BG_PILL_COMPLETED if vs.use_worktree else (BG_PILL_ACTIVE if f3 else BG_PILL),
+            bold=vs.use_worktree or f3,
             action="toggle_worktree",
             max_w=max(12, mw - (wx - mx) - 3),
+        )
+        canvas.put_text(
+            mx + 2,
+            my + 11,
+            f"  Will Launch: ▶ {eff_fp.upper()} fork  ·  ↑/↓ rows  ·  ←/→ or ^N switch LLM  ·  Enter launch",
+            max_w=mw - 4,
+            fg=dst_fg,
+            bg=BG_MODAL,
+            bold=True,
         )
         bx = mx + 2
         bx += canvas.draw_pill(
             bx,
-            my + 12,
-            " ▣ Open Fork Docked in ags (Enter) ",
-            fg=FG_PILL_RESUME,
-            bg=BG_PILL_RESUME,
+            my + 13,
+            f" ▣ Open {eff_fp.upper()} Fork in ags (Enter) ",
+            fg="#06090d",
+            bg=dst_fg,
             bold=True,
             action="fork_submit_here",
         )
         bx += 1
         bx += canvas.draw_pill(
             bx,
-            my + 12,
-            " ↗ New Window + ags (^E) ",
+            my + 13,
+            " ↗ New Window + ags (^E / ⌥O) ",
             fg=FG_BOLD,
             bg=BG_PILL_IDLE,
             bold=True,
             action="fork_submit_window",
         )
         bx += 1
-        canvas.draw_pill(bx, my + 12, " Cancel (Esc) ", fg=FG_MUTED, bg=BG_PILL, action="modal_cancel")
+        canvas.draw_pill(bx, my + 13, " Cancel (Esc) ", fg=FG_MUTED, bg=BG_PILL, action="modal_cancel")
 
-    elif vs.input_mode in ("new_name", "new_ws", "new_prompt"):
-        mw = min(84, w - 6)
-        mh = 15
+    elif vs.input_mode in ("new_provider", "new_name", "new_ws", "new_prompt", "new_worktree"):
+        mw = min(88, w - 4)
+        mh = 16
         mx = (w - mw) // 2
         my = max(1, (h - mh) // 2)
-        is_agy = vs.new_provider == "agy"
-        is_cl = vs.new_provider == "claude"
-        is_cx = vs.new_provider == "codex"
-        is_pi = vs.new_provider == "pi"
         _, p_fg, _ = _provider_style(vs.new_provider)
         canvas.draw_box(mx, my, mw, mh, border_fg=p_fg, bg=BG_MODAL, bold_border=True)
         canvas.put_text(
             mx + 2,
             my,
-            f" + LAUNCH NEW {vs.new_provider.upper()} SESSION ",
+            f" + LAUNCH NEW [{vs.new_provider.upper()}] SESSION ",
             fg=p_fg,
             bg=BG_MODAL,
             bold=True,
         )
-        px = mx + 2
-        px += canvas.put_text(px, my + 2, "Agent Harness  : ", fg=FG_SUB, bg=BG_MODAL)
-        px += canvas.draw_pill(
-            px, my + 2, " ● agy ", fg=FG_AGY, bg=BG_PILL_AGY if is_agy else BG_PILL, bold=is_agy, action="set_new_provider", payload="agy"
-        )
-        px += 1
-        px += canvas.draw_pill(
-            px, my + 2, " ● claude ", fg=FG_CLAUDE, bg=BG_PILL_CLAUDE if is_cl else BG_PILL, bold=is_cl, action="set_new_provider", payload="claude"
-        )
-        px += 1
-        px += canvas.draw_pill(
-            px, my + 2, " ● codex ", fg=FG_CODEX, bg=BG_PILL_CODEX if is_cx else BG_PILL, bold=is_cx, action="set_new_provider", payload="codex"
-        )
-        px += 1
-        px += canvas.draw_pill(
-            px, my + 2, " ● pi ", fg=FG_PI, bg=BG_PILL_PI if is_pi else BG_PILL, bold=is_pi, action="set_new_provider", payload="pi"
-        )
-        canvas.put_text(px + 2, my + 2, "(^G to cycle)", max_w=max(1, mw - (px - mx) - 4), fg=FG_MUTED, bg=BG_MODAL)
-
+        f0 = vs.input_mode == "new_provider"
         f1 = vs.input_mode == "new_name"
         f2 = vs.input_mode == "new_ws"
         f3 = vs.input_mode == "new_prompt"
+        f4 = vs.input_mode == "new_worktree"
+
+        px = mx + 2
+        px += canvas.put_text(
+            px,
+            my + 2,
+            "▸ Agent Harness  : " if f0 else "  Agent Harness  : ",
+            fg=FG_GOLD if f0 else FG_SUB,
+            bg=BG_MODAL,
+            bold=f0,
+        )
+        for idx_p, (p_id, p_col) in enumerate((("agy", FG_AGY), ("claude", FG_CLAUDE), ("codex", FG_CODEX), ("pi", FG_PI)), start=1):
+            sel_p = vs.new_provider == p_id
+            lbl_p = f" ▶ [● {idx_p}:{p_id.upper()}] " if sel_p else f" ○ {idx_p}:{p_id} "
+            px += canvas.draw_pill(
+                px,
+                my + 2,
+                lbl_p,
+                fg="#06090d" if sel_p else FG_MUTED,
+                bg=p_col if sel_p else BG_CANVAS,
+                bold=sel_p,
+                action="set_new_provider",
+                payload=p_id,
+            )
+            px += 1
+        canvas.put_text(
+            px,
+            my + 2,
+            "←/→" if f0 else "^N",
+            max_w=max(1, mw - (px - mx) - 2),
+            fg=FG_GOLD if f0 else FG_MUTED,
+            bg=BG_MODAL,
+            bold=f0,
+        )
+
+        lbl_placeholder = f"(optional — ↓ to name, or Enter for 'New {vs.new_provider} Session')"
         canvas.put_text(
             mx + 2,
             my + 4,
-            f"Session Label  : {vs.input_buf}{'█' if f1 else ''}",
+            f"{'▸' if f1 else ' '} Session Label  : {vs.input_buf}{'█' if f1 else ''}"
+            if (f1 or vs.input_buf)
+            else f"  Session Label  : {lbl_placeholder}",
             max_w=mw - 4,
-            fg=FG_BOLD if f1 else FG_SUB,
+            fg=FG_BOLD if f1 else (FG_SUB if vs.input_buf else FG_MUTED),
             bg=BG_MODAL,
             bold=f1,
         )
+        canvas.register_hitbox(mx + 2, my + 4, mx + mw - 3, my + 4, "focus_new_field", "new_name")
+
         canvas.put_text(
             mx + 2,
             my + 6,
-            f"Workspace Dir  : {vs.input_buf2}{'█' if f2 else ''}",
+            f"{'▸' if f2 else ' '} Workspace Dir  : {vs.input_buf2}{'█' if f2 else ''}",
             max_w=mw - 4,
             fg=FG_CYAN if f2 else FG_SUB,
             bg=BG_MODAL,
             bold=f2,
         )
+        canvas.register_hitbox(mx + 2, my + 6, mx + mw - 3, my + 6, "focus_new_field", "new_ws")
+
         canvas.put_text(
             mx + 2,
             my + 8,
-            f"Initial Prompt : {vs.input_buf3}{'█' if f3 else ''}",
+            f"{'▸' if f3 else ' '} Initial Prompt : {vs.input_buf3}{'█' if f3 else ''}"
+            if (f3 or vs.input_buf3)
+            else "  Initial Prompt : (optional — leave blank for interactive prompt)",
             max_w=mw - 4,
-            fg=FG_GOLD if f3 else FG_SUB,
+            fg=FG_GOLD if f3 else (FG_SUB if vs.input_buf3 else FG_MUTED),
             bg=BG_MODAL,
             bold=f3,
         )
+        canvas.register_hitbox(mx + 2, my + 8, mx + mw - 3, my + 8, "focus_new_field", "new_prompt")
+
         wx = mx + 2
-        wx += canvas.put_text(wx, my + 10, "Git Worktree   : ", fg=FG_SUB, bg=BG_MODAL)
+        wx += canvas.put_text(
+            wx,
+            my + 10,
+            "▸ Git Worktree   : " if f4 else "  Git Worktree   : ",
+            fg=FG_GOLD if f4 else FG_SUB,
+            bg=BG_MODAL,
+            bold=f4,
+        )
         wt_new_lbl = (
-            " ☑ Isolated Git Worktree + Branch (^T) "
+            " ☑ Isolated Git Worktree + Branch (Space/^T) "
             if vs.use_worktree
-            else " ☐ Direct Workspace Folder (^T for Git Worktree) "
+            else " ☐ Direct Workspace Folder (Space/^T for Git Worktree) "
         )
         canvas.draw_pill(
             wx,
             my + 10,
             wt_new_lbl,
-            fg=FG_EMERALD if vs.use_worktree else FG_SUB,
-            bg=BG_PILL_COMPLETED if vs.use_worktree else BG_PILL,
-            bold=vs.use_worktree,
+            fg=FG_EMERALD if vs.use_worktree else (FG_BOLD if f4 else FG_SUB),
+            bg=BG_PILL_COMPLETED if vs.use_worktree else (BG_PILL_ACTIVE if f4 else BG_PILL),
+            bold=vs.use_worktree or f4,
             action="toggle_worktree",
             max_w=max(12, mw - (wx - mx) - 3),
         )
+        canvas.put_text(
+            mx + 2,
+            my + 11,
+            f"  Will Launch    : ▶ {vs.new_provider.upper()} · ←/→, 1-4, or ^N switch LLM · ↑/↓ rows · Enter launch",
+            max_w=mw - 4,
+            fg=p_fg,
+            bg=BG_MODAL,
+            bold=True,
+        )
         bx = mx + 2
         bx += canvas.draw_pill(
-            bx, my + 12, " ▶ Launch in ags Terminal (Enter) ", fg=FG_BOLD, bg=BG_PILL_CORAL, bold=True, action="new_submit_tab"
+            bx,
+            my + 13,
+            f" ▶ Launch {vs.new_provider.upper()} in ags (Enter) ",
+            fg="#06090d",
+            bg=p_fg,
+            bold=True,
+            action="new_submit_tab",
         )
         bx += 1
         bx += canvas.draw_pill(
-            bx, my + 12, " ↗ Detached Window (⌥O / ^B) ", fg=FG_PILL_RESUME, bg=BG_PILL_RESUME, bold=True, action="new_submit_bg"
+            bx,
+            my + 13,
+            " ↗ Detached Window (⌥O / ^E) ",
+            fg=FG_PILL_RESUME,
+            bg=BG_PILL_RESUME,
+            bold=True,
+            action="new_submit_bg",
         )
         bx += 1
-        canvas.draw_pill(bx, my + 12, " Cancel (Esc) ", fg=FG_MUTED, bg=BG_PILL, action="modal_cancel")
+        canvas.draw_pill(bx, my + 13, " Cancel (Esc) ", fg=FG_MUTED, bg=BG_PILL, action="modal_cancel")
 
     elif vs.input_mode in ("prompt", "answer") and active_session is not None:
         s = active_session
@@ -2905,7 +2967,7 @@ def _draw_modal_overlay(canvas: Canvas, vs: ViewState, active_session: SessionRe
         canvas.put_text(mx + 2, my, " ✻ AGS MISSION CONTROL · KEYBOARD & MOUSE ", fg=FG_CORAL, bg=BG_MODAL, bold=True)
         rows = [
             ("Enter / [▶ Term]", "Open live interactive terminal directly inside ags"),
-            ("Ctrl+G (in Terminal)", "Return to Session Board (Esc stays 100% inside terminal!)"),
+            ("Ctrl+B (in Terminal)", "Return to Session Board (Esc stays 100% inside terminal!)"),
             ("Ctrl+O (in Terminal) · ⌥O", "Ctrl+O expands tool logs inside agy · ⌥O (or 'o' on Board) opens window"),
             ("- / + (or #) · , / .", "Board cards (4/6/9/12) · , / . (or ö / ä) lock font size (German Mac friendly!)"),
             ("Ctrl+↑/↓ or ⌥↑/↓ (in Term)", "Switch between sessions right from inside highlighted terminal"),
@@ -2913,7 +2975,7 @@ def _draw_modal_overlay(canvas: Canvas, vs: ViewState, active_session: SessionRe
             ("Ctrl+E (inside Terminal)", "Toggle Full-Width Terminal Zoom ↔ Stage Manager side rails"),
             ("o / Option+O (⌥O)", "Focus open window, or pop embedded terminal out to detached window"),
             ("Ctrl+D (on external window)", "Pull an external Terminal.app window straight into ags"),
-            ("F (Board) / Ctrl+F (Term)", "Fork chat (^G switches agy/claude/codex/pi cross-fork · ^T isolates Git Worktree!)"),
+            ("F (Board) / Ctrl+F (Term)", "Fork chat (←/→ or 1-4 or ^N switches agy/claude/codex/pi · ^T Git Worktree!)"),
             ("S (Board) · ! (Alerts)", "Star/unstar Top-Left ★ TOP quick slot (S) · Cycle Bell/Desktop/Mute alerts (!)"),
             ("Status Color Rule", "Yellow/Orange = WIP Busy · Green = Completed (<24h) · Blue = Idle (>24h or clicked away)"),
             ("d / Click [⊘] · z (Archive)", "Kill session & move to Archive · z opens Archive (>72h inactive live there; Pins never archive!)"),
@@ -2972,7 +3034,21 @@ def render_frame(
         _draw_inspector(canvas, body_y + body_h + bottom_gap, inspector_h, visible_sessions, vs)
 
     # Inline rename renders right inside the card / Center Stage top border — no blocking modal needed!
-    if vs.input_mode in ("fork_name", "fork_prompt", "new_name", "new_ws", "new_prompt", "prompt", "answer", "attach", "help"):
+    if vs.input_mode in (
+        "fork_provider",
+        "fork_name",
+        "fork_prompt",
+        "fork_worktree",
+        "new_provider",
+        "new_name",
+        "new_ws",
+        "new_prompt",
+        "new_worktree",
+        "prompt",
+        "answer",
+        "attach",
+        "help",
+    ):
         sel_sess = (
             visible_sessions[vs.selected_idx]
             if visible_sessions and 0 <= vs.selected_idx < len(visible_sessions)

@@ -25,7 +25,7 @@ Agent CLIs (`agy`, `claude`, `codex`, `pi`) give you raw speed, filesystem groun
    - **Sequential Pinning (`◈ #1, #2, #3…`) & 72-Hour Auto-Archive Vault (`z`):** Pin core workstreams in exact pin order so they never move or auto-archive, while unpinned chats inactive for >72h tidy themselves into the Archive Vault.
 4. **Apple Stage Manager inside Your Terminal (~4 MB/session vs 1.5 GB Electron IDEs):**
    - Pressing **`Enter`** focuses the selected chat in **Highlight View** — a live, interactive embedded VT100/ConPTY terminal in the center (~75% width) flanked by a recency-sorted **Left Queue** (~25% width) + optional **`★ TOP`** starred slot.
-   - **`Esc` stays 100% inside the agent** (closing `/usage` or cancelling a turn never kicks you back to the board; **`Ctrl+G`** returns to the Board), with smooth trackpad scrollback, drag-to-copy, `Cmd+V`/`Ctrl+V` paste, Finder/Explorer file attach (`Ctrl+A` or drag-and-drop), pop-out to a native OS terminal window (`Option+O` / `Alt+O`), and instant dock-back (`Ctrl+D`).
+   - **`Esc` stays 100% inside the agent** (closing `/usage` or cancelling a turn never kicks you back to the board; **`Ctrl+B`** returns to the Board), with smooth trackpad scrollback, drag-to-copy, `Cmd+V`/`Ctrl+V` paste, Finder/Explorer file attach (`Ctrl+A` or drag-and-drop), pop-out to a native OS terminal window (`Option+O` / `Alt+O`), and instant dock-back (`Ctrl+D`).
 5. **Non-Disruptive Forking, Cross-CLI Handoffs & Isolated Git Worktrees (`Ctrl+F`):**
    - Branch an active conversation **without interrupting or restarting the main running chat**, optionally **hand off full conversation context across providers (`agy` ↔ `claude` ↔ `codex` ↔ `pi`)** when you hit rate limits or want a second model's take (or hand off to a self-hosted GPU model via `pi`), and check **`☑ Isolated Git Worktree + Branch`** (`Ctrl+T`) so parallel forks edit sibling `<repo>-wt-<slug>` directories (`⎇ branch +NΔ`) without stomping on each other's files.
 
@@ -110,9 +110,9 @@ When `ags` opens, your sessions are arranged on a clean, fixed Bento grid:
 Press **`Enter`** on any session card to open **Highlight View** (Apple Stage Manager layout):
 - **Center Pane (~75% width):** A live, interactive VT100 / ConPTY terminal running your actual `agy`, `claude`, or `codex` CLI session directly inside `ags`. Type prompts, run `/model` or `/usage`, answer tool approvals, and paste multi-line text (`Cmd+V` or `Ctrl+V`) normally.
 - **Left Bar (~25% width):** Keeps your sessions sorted by **last active / engaged-with session** (below any starred `★ TOP` quick-access card) with live status colors, your last prompt (`>`), and the LLM's latest reply/thinking (`✻`). Click any card on the left (or press `Ctrl+↑` / `Ctrl+↓`) to switch chats instantaneously — opening a Green (`● COMPLETED`) chat and clicking away without engaging automatically settles it to Blue (`● IDLE`).
-- **Important — Returning to Board (`Ctrl+G`):**
-  - **`Esc`** goes directly to the embedded `agy` / `claude` / `codex` terminal (so cancelling turns or closing `/usage` inside the agent works naturally without kicking you out of the chat).
-  - Press **`Ctrl+G`** (or click `← Board (^G)`) to return to the Session Board.
+- **Important — Returning to Board (`Ctrl+B`):**
+  - **`Esc`** goes directly to the embedded `agy` / `claude` / `codex` / `pi` terminal (so cancelling turns or closing `/usage` inside the agent works naturally without kicking you out of the chat).
+  - Press **`Ctrl+B`** (or click `← Board (^B)`) to return to the Session Board (`Ctrl+]` and `Ctrl+G` also work).
 - **Smooth History Scrolling & Copy/Paste:**
   - Two-finger trackpad / mouse wheel scroll (or `PgUp` / `PgDn`) scrolls smoothly line-by-line through thousands of lines of native terminal history; press `End` (or click the bottom `↑ History` pill) to jump back to the live prompt.
   - **Copy text:** Click and drag across any text inside the embedded terminal to select and auto-copy it to your OS clipboard (or press `Ctrl+Y`).
@@ -123,16 +123,16 @@ Press **`Enter`** on any session card to open **Highlight View** (Apple Stage Ma
 - **Full-Context & Cross-Provider Fork (`Ctrl+F`):**
   1. Press `Ctrl+F` inside any chat (or `F` on the Board).
   2. Type immediately to rename the fork (the default `<Title> (fork)` name is pre-selected Finder-style; press `Tab` if you also want to queue an initial instruction).
-  3. *(Optional — Cross-Provider Fork)* Press **`Ctrl+G`** (or click **`Target CLI`**) inside the fork popup to switch between **`agy`**, **`claude`**, and **`codex`** — handing off full conversation history from one agent CLI directly into another whenever you hit quota limits or want a second model's opinion.
+  3. *(Optional — Cross-Provider Fork)* Press **`↑`** to focus **`Target CLI`** and use **`←` / `→`** or **`1`–`4`** (or press **`Ctrl+N`** from any field, or click a pill) to switch between **`agy`**, **`claude`**, **`codex`**, and **`pi`** — handing off full conversation history from one agent CLI directly into another whenever you hit quota limits or want a second model's opinion.
   4. *(Optional — Git Worktree Isolation)* Press **`Ctrl+T`** (or click **`Isolation`**) inside the fork popup to check **`☑ Isolated Git Worktree + Branch`**. `ags` creates a sibling `<repo>-wt-<slug>` directory on an `ags/<slug>` branch, displays a live `⎇ branch +NΔ` dirty-file badge on the card, and automatically prunes clean unused worktrees when you archive (`d`) the session (preserving any worktree that has uncommitted edits).
   5. Press **`Enter`** to launch the fork **docked directly inside `ags` at the top of your active queue**, leaving your main session completely undisturbed. *(Press **`Ctrl+E`** in the fork popup to also pop the fork out into a new Terminal window + `ags`.)*
 - **Star a Dedicated Top-Left `★ TOP` Quick Slot (`Shift+S` or `ags star`):**
   - Press **`S`** on any session on the Board (or run `ags star <id-or-title>`) to anchor that session permanently in Highlight View's dedicated Top-Left `★ TOP` quick-access card above your active session queue.
 - **Background Task Completion & Question Alerts (`!` or `ags notify`):**
   - Press **`!`** on the Board (or click `♪ Bell (!)` in the top bar) to cycle alert modes (`bell` = terminal bell + toast, `desktop` = OS desktop notification + bell + toast, `off` = silent) whenever a background session finishes a turn or asks a question.
-- **New `agy`, `claude`, or `codex` Session (`Ctrl+T` or `c`):**
+- **New `agy`, `claude`, `codex`, or `pi` Session (`Ctrl+T` or `c`):**
   - Press `Ctrl+T` from inside any chat (or `c` on the Board) to open the New Session dialog.
-  - Press `Ctrl+G` inside the dialog (or click the harness pills) to cycle between **`agy`**, **`claude`**, and **`codex`**, optionally toggle **`☑ Isolated Git Worktree + Branch`** (`Ctrl+T`), pick a name & workspace folder (`Tab` autocompletes directories), and press `Enter` (or `Option+O` / `Alt+O` for a detached window).
+  - Use **`←` / `→`** or **`1`–`4`** (or **`Ctrl+N`**, or click the harness pills) to choose **`agy`**, **`claude`**, **`codex`**, or **`pi`** (highlighted with a solid inverted **`▶ [● 4:PI]`** pill), optionally press `↓` / `Tab` to set a name & workspace folder (`Tab` autocompletes directories) or toggle **`☑ Isolated Git Worktree + Branch`** (`Ctrl+T`), and press `Enter` (or `Option+O` / `Ctrl+E` for a detached window).
 - **Pop Out (`Option+O` / `Alt+O`) & Dock Back (`Ctrl+D`):**
   - Press **`Option+O`** (`⌥O` on macOS, `Alt+O` on Windows / Linux) to pop the current session out into a standalone OS terminal window (`Terminal.app`, `iTerm2`, `Windows Terminal`, `WezTerm`, `Kitty`, etc.).
   - Press **`Ctrl+D`** (`^D`) (or click `↓ Dock (^D)`) to pull a popped-out window right back into `ags`'s embedded terminal without restarting the agent.
@@ -145,12 +145,12 @@ Press **`Enter`** on any session card to open **Highlight View** (Apple Stage Ma
 | Shortcut | Action |
 |---|---|
 | *Normal typing / `Enter` / `Esc`* | Sent directly to the live `agy` / `claude` / `codex` terminal |
-| `Ctrl+G` (`^G`) | Return to the Session Board |
+| `Ctrl+B` (`^B`) | Return to the Session Board (`Ctrl+]` / `Ctrl+G` also supported) |
 | `Ctrl+↑` / `Ctrl+↓` | Switch to previous / next session |
 | `Ctrl+E` (`^E`) | Toggle Full-Width Terminal Zoom (hide/show Left Bar) |
 | `Ctrl+P` (`^P`) | Pin / unpin the currently opened session (`◈ #1 .. #N`) directly from Highlight View |
-| `Ctrl+F` (`^F`) | Fork current session (`^G` cross-provider handoff · `^T` Git worktree isolation) |
-| `Ctrl+T` (`^T`) | Start a brand-new `agy`, `claude`, or `codex` session |
+| `Ctrl+F` (`^F`) | Fork current session (`←/→`, `1-4`, or `^N` cross-provider handoff · `^T` Git worktree) |
+| `Ctrl+T` (`^T`) | Start a brand-new `agy`, `claude`, `codex`, or `pi` session (`←/→` or `1-4` selects LLM) |
 | `Ctrl+A` (`^A`) | Attach files / images to the active session (search or native OS picker) |
 | `Option+O` (`⌥O` / `Alt+O`) | Pop session out into a standalone OS Terminal window (or focus window) |
 | `Ctrl+D` (`^D`) | Dock a popped-out / external window into `ags` |

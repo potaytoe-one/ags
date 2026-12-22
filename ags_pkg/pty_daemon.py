@@ -1496,7 +1496,7 @@ def run_attach_client(sock_path_str: str, title: str = "", provider: str = "agy"
 
     prov_lbl = provider if provider in ("claude", "codex", "pi") else "agy"
     clean_t = (title or prov_lbl).replace("\n", " ").replace("\r", " ")[:54]
-    write_stdout_bytes(stdout_fd, f"\x1b]0;● {prov_lbl} · {clean_t} (Ctrl+G to dock back into ags)\x07".encode("utf-8"))
+    write_stdout_bytes(stdout_fd, f"\x1b]0;● {prov_lbl} · {clean_t} (Ctrl+B to dock back into ags)\x07".encode("utf-8"))
 
     hello = json.dumps({"action": "attach_raw", "cols": cols, "rows": rows, "tty": my_tty}) + "\n"
     sock.sendall(hello.encode("utf-8"))
@@ -1554,7 +1554,7 @@ def run_attach_client(sock_path_str: str, title: str = "", provider: str = "agy"
                     break
                 if not inp:
                     break
-                if b"\x07" in inp or b"\x1d" in inp:
+                if b"\x02" in inp or b"\x07" in inp or b"\x1d" in inp:
                     break
                 try:
                     sock.sendall(inp)
