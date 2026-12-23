@@ -15,6 +15,7 @@ from .ansi import (
     BG_CARD,
     BG_CARD_BUSY,
     BG_CARD_COMPLETED,
+    BG_CARD_DECISION,
     BG_CARD_HOVER,
     BG_CARD_IDLE,
     BG_CARD_LIVE,
@@ -32,6 +33,8 @@ from .ansi import (
     BG_PILL_CODEX,
     BG_PILL_COMPLETED,
     BG_PILL_CORAL,
+    BG_PILL_DECISION,
+    BG_PILL_DECISION_BRIGHT,
     BG_PILL_DISABLE,
     BG_PILL_IDLE,
     BG_PILL_PI,
@@ -42,6 +45,9 @@ from .ansi import (
     BORDER_BUSY_SEL,
     BORDER_COMPLETED,
     BORDER_COMPLETED_SEL,
+    BORDER_DECISION,
+    BORDER_DECISION_PULSE,
+    BORDER_DECISION_SEL,
     BORDER_DIM,
     BORDER_DISABLED,
     BORDER_HOVER,
@@ -62,6 +68,8 @@ from .ansi import (
     FG_COMPLETED,
     FG_CORAL,
     FG_CYAN,
+    FG_DECISION,
+    FG_DECISION_TEXT,
     FG_DIFF_ADD,
     FG_DIFF_DEL,
     FG_DIM,
@@ -135,7 +143,8 @@ class ViewState:
     input_buf3: str = ""
     option_idx: int = -1  # -1 = custom text input, >=0 = quick-reply option index
     toast_msg: str = ""
-    toast_kind: str = "ok"  # "ok" | "warn" | "err"
+    toast_kind: str = "ok"  # "ok" | "warn" | "err" | "decision"
+    toast_cid: str = ""
     mux_backend_name: str = "term-tab"
     total_unfiltered: int = 0
     disabled_hidden_count: int = 0
@@ -211,8 +220,10 @@ def _status_theme(
         b_fg = BORDER_HOVER if selected else BORDER_DISABLED
         return ("⊘", FG_DIM, BG_PILL, b_fg, BG_CANVAS, "DISABLED")
     if s.needs_decision and s.is_live:
-        b_fg = BORDER_SEL if selected else FG_CORAL
-        return ("⚠", FG_BOLD, BG_PILL_CORAL, b_fg, BG_CARD_BUSY, "NEEDS DECISION")
+        pulse_on = (anim_tick % 2) == 0
+        b_fg = BORDER_DECISION_SEL if selected else (BORDER_DECISION_PULSE if pulse_on else BORDER_DECISION)
+        p_bg = BG_PILL_DECISION_BRIGHT if pulse_on else BG_PILL_DECISION
+        return ("◆", FG_BOLD, p_bg, b_fg, BG_CARD_DECISION, "NEEDS DECISION")
     if s.sending_prompt or s.is_thinking or s.session_state == "busy":
         b_fg = BORDER_BUSY_SEL if selected else BORDER_BUSY
         sub_lbl = (
@@ -486,8 +497,10 @@ def _draw_top_bars(
     if not vs.show_archive:
         n_decide = sum(1 for s in all_sessions if s.is_live and not s.disabled and not s.is_archived and s.needs_decision)
         if n_decide > 0 or vs.only_questions:
-            dec_lbl = f" ⚠ {n_decide} waiting (Q) " if n_decide > 0 else " ⚠ Waiting filter (Q) "
-            _draw_r0_pill(dec_lbl, FG_BOLD, BG_PILL_CORAL if n_decide > 0 else BG_PILL_BUSY, True, "toggle_only_questions")
+            dec_pulse = (vs.anim_tick % 2) == 0
+            dec_lbl = f" ◆ {n_decide} DECIDE (Q) " if n_decide > 0 else " ◆ Waiting filter (Q) "
+            dec_bg = (BG_PILL_DECISION_BRIGHT if dec_pulse else BG_PILL_DECISION) if n_decide > 0 else BG_PILL_BUSY
+            _draw_r0_pill(dec_lbl, FG_BOLD, dec_bg, True, "toggle_only_questions")
         open_filter_lbl = (
             f" ● {n_open} live (w) "
             if vs.only_open_windows
@@ -678,21 +691,42 @@ def _draw_top_bars(
             (" ⌕ (/) ", FG_SUB, BG_PILL, False, "start_search"),
             (" ? ", FG_MUTED, BG_PILL, False, "toggle_help"),
         ])
+    # Reserve space on the right side of Row 1 whenever a toast/decision notification is active
+    # so trailing toolbar pills NEVER squeeze out or clip notifications in Stage mode!
+    toast_pill = ""
+    if vs.toast_msg and w >= 48:
+        max_toast_w = min(max(26, (w * 46) // 100), max(22, w - 30))
+        toast_body = truncate_to_width(vs.toast_msg, max(12, max_toast_w - 2))
+        toast_pill = f" {toast_body} "
+    pill_right_lim = (w - str_width(toast_pill) - 3) if toast_pill else (w - 1)
+
     for label, fg, bg, is_bold, act in pills:
         pw = str_width(label)
-        if bx + pw >= w - 1:
+        if bx + pw >= pill_right_lim:
             break
         bx += canvas.draw_pill(bx, 1, label, fg=fg, bg=bg, bold=is_bold, action=act)
         bx += 2
 
-    # Right side of Row 1: toast message or quick status
-    if vs.toast_msg:
-        t_fg = FG_EMERALD if vs.toast_kind == "ok" else (FG_GOLD if vs.toast_kind == "warn" else FG_RED)
-        avail = w - bx - 2
-        if avail >= 12:
-            msg = truncate_to_width(vs.toast_msg, avail)
-            mw = str_width(msg)
-            canvas.put_text(w - mw - 1, 1, msg, fg=t_fg, bg=BG_RIBBON, bold=True)
+    # Right side of Row 1: crisp boxed toast / clickable decision alert banner
+    if toast_pill:
+        tw = str_width(toast_pill)
+        tx_toast = max(bx, w - tw - 1)
+        if vs.toast_kind == "decision":
+            pulse_t = (vs.anim_tick % 2) == 0
+            canvas.draw_pill(
+                tx_toast,
+                1,
+                toast_pill,
+                fg=FG_BOLD,
+                bg=BG_PILL_DECISION_BRIGHT if pulse_t else BG_PILL_DECISION,
+                bold=True,
+                action="jump_to_decision",
+                payload=vs.toast_cid,
+            )
+        else:
+            t_fg = FG_EMERALD if vs.toast_kind == "ok" else (FG_GOLD if vs.toast_kind == "warn" else FG_RED)
+            t_bg = BG_PILL_COMPLETED if vs.toast_kind == "ok" else (BG_PILL_BUSY if vs.toast_kind == "warn" else BG_PILL_DISABLE)
+            canvas.draw_pill(tx_toast, 1, toast_pill, fg=t_fg, bg=t_bg, bold=True)
 
 
 def _fit_wt_badge(raw_badge: str, avail_inner_w: int) -> str:
@@ -763,7 +797,8 @@ def _draw_bento_card(
         s, selected=selected, anim_tick=anim_tick
     )
     is_busy = not s.disabled and (s.sending_prompt or s.is_thinking or s.session_state == "busy")
-    if hovered and not selected and not s.disabled:
+    is_decision = bool(not s.disabled and s.is_live and s.needs_decision)
+    if hovered and not selected and not s.disabled and not is_decision:
         card_bg = BG_CARD_HOVER
 
     # Register whole-card selection hitbox first so inner action pills override it
@@ -775,8 +810,8 @@ def _draw_bento_card(
         h,
         border_fg=border_fg,
         bg=card_bg,
-        bold_border=selected or is_busy or s.session_state == "completed",
-        heavy_border=selected,
+        bold_border=selected or is_decision or is_busy or s.session_state == "completed",
+        heavy_border=selected or is_decision,
     )
 
     pad_x = 3 if w >= 44 else 2
@@ -960,14 +995,27 @@ def _draw_bento_card(
 
         elif (s.needs_decision or s.pending_question) and not dim:
             q_src = s.decision_prompt if s.needs_decision else s.pending_question
-            q_fg = FG_CORAL if s.needs_decision else FG_GOLD
-            q_lines = wrap_to_width(q_src, max(8, iw - 2), max_lines=min(3, rem_rows))
+            q_lines = wrap_to_width(q_src, max(8, iw - 3), max_lines=min(3, rem_rows))
             for li, qln in enumerate(q_lines):
                 if cur_y >= content_bot:
                     break
-                pref = ("⚠ " if s.needs_decision else "? ") if li == 0 else "  "
-                qw = canvas.put_text(ix, cur_y, pref, fg=q_fg, bg=card_bg, bold=True)
-                canvas.put_text(ix + qw, cur_y, qln, max_w=max(1, iw - qw), fg=q_fg, bg=card_bg, bold=s.needs_decision)
+                if s.needs_decision:
+                    canvas.fill_rect(ix, cur_y, iw, 1, bg=BG_PILL_DECISION)
+                    pref = " ◆ " if li == 0 else "   "
+                    qw = canvas.put_text(ix, cur_y, pref, fg=FG_DECISION, bg=BG_PILL_DECISION, bold=True)
+                    canvas.put_text(
+                        ix + qw,
+                        cur_y,
+                        qln,
+                        max_w=max(1, iw - qw - 1),
+                        fg=FG_DECISION_TEXT,
+                        bg=BG_PILL_DECISION,
+                        bold=True,
+                    )
+                else:
+                    pref = "? " if li == 0 else "  "
+                    qw = canvas.put_text(ix, cur_y, pref, fg=FG_GOLD, bg=card_bg, bold=True)
+                    canvas.put_text(ix + qw, cur_y, qln, max_w=max(1, iw - qw), fg=FG_GOLD, bg=card_bg)
                 cur_y += 1
 
         else:
@@ -1271,7 +1319,8 @@ def _draw_satellite_card(
 ) -> None:
     glyph, glyph_fg, _pill_bg, b_fg, bg, _lbl = _status_theme(s, selected=selected, anim_tick=anim_tick)
     actively_thinking = not s.disabled and (s.sending_prompt or s.is_thinking or s.session_state == "busy")
-    if hovered and not selected and not s.disabled:
+    is_sat_decision = bool(not s.disabled and s.is_live and s.needs_decision)
+    if hovered and not selected and not s.disabled and not is_sat_decision:
         bg = BG_CARD_HOVER
 
     canvas.register_hitbox(x, y, x + w - 1, y + h - 1, "select_card", idx)
@@ -1282,8 +1331,8 @@ def _draw_satellite_card(
         h,
         border_fg=b_fg,
         bg=bg,
-        bold_border=selected or actively_thinking or s.session_state == "completed",
-        heavy_border=selected,
+        bold_border=selected or is_sat_decision or actively_thinking or s.session_state == "completed",
+        heavy_border=selected or is_sat_decision,
     )
 
     ix = x + 2
@@ -1333,7 +1382,12 @@ def _draw_satellite_card(
 
     # Row 3: live thinking ticker OR latest tool call OR prompt
     if h >= 5:
-        if actively_thinking and not dim:
+        if is_sat_decision and not dim:
+            q_sat = s.decision_prompt or s.pending_question or "Waiting for your decision"
+            canvas.fill_rect(ix, y + 3, iw, 1, bg=BG_PILL_DECISION)
+            qw_s = canvas.put_text(ix, y + 3, "◆ ", max_w=2, fg=FG_DECISION, bg=BG_PILL_DECISION, bold=True)
+            canvas.put_text(ix + qw_s, y + 3, q_sat, max_w=max(1, iw - qw_s), fg=FG_DECISION_TEXT, bg=BG_PILL_DECISION, bold=True)
+        elif actively_thinking and not dim:
             spin = _SPINNER_FRAMES[anim_tick % len(_SPINNER_FRAMES)]
             canvas.put_text(
                 ix,
@@ -1580,9 +1634,12 @@ def _draw_minimized_stage_tile(
     glyph, g_fg, _pill_bg, b_fg, bg, st_lbl = _status_theme(
         s, selected=(hovered or is_active_stage), anim_tick=anim_tick
     )
-    is_busy = not s.disabled and (s.sending_prompt or s.is_thinking or s.session_state == "busy")
-    is_done = (not is_busy) and (not s.disabled) and s.session_state == "completed"
-    if is_active_stage:
+    is_decision = bool(not s.disabled and s.is_live and s.needs_decision)
+    is_busy = (not is_decision) and (not s.disabled) and (s.sending_prompt or s.is_thinking or s.session_state == "busy")
+    is_done = (not is_decision) and (not is_busy) and (not s.disabled) and s.session_state == "completed"
+    if is_decision:
+        bg = BG_CARD_DECISION
+    elif is_active_stage:
         bg = BG_CARD_SEL
     elif hovered and not s.disabled:
         bg = BG_CARD_HOVER
@@ -1595,8 +1652,8 @@ def _draw_minimized_stage_tile(
         h,
         border_fg=b_fg,
         bg=bg,
-        bold_border=(is_busy or is_done or hovered or is_last_engaged or is_quick_pinned or is_active_stage),
-        heavy_border=is_active_stage,
+        bold_border=(is_decision or is_busy or is_done or hovered or is_last_engaged or is_quick_pinned or is_active_stage),
+        heavy_border=(is_active_stage or is_decision),
     )
 
     ix = x + 2
@@ -1604,7 +1661,7 @@ def _draw_minimized_stage_tile(
     _g, _gfg, _pbg, _fl, short_l = _status_visuals(s, anim_tick)
     prov_lbl, prov_fg, _ = _provider_style(s.provider, dimmed=s.disabled)
 
-    # Top border: ` [1] ★ TOP·agy ` or ` [2] ▶ OPEN·agy ` or ` [3] ● agy·DONE `
+    # Top border: ` [1] ★ TOP·agy ` or ` [1] ★ ⚠ DECIDE agy ` or ` [2] ⚠ DECIDE agy `
     age_s = format_age(s.last_engaged_ts or s.last_modified_ts).replace(" ago", "")
     idx_tag = f" [{idx + 1}]"
     tx = x + 1
@@ -1612,11 +1669,17 @@ def _draw_minimized_stage_tile(
         tx,
         y,
         idx_tag,
-        fg=FG_GOLD if is_active_stage else FG_SUB,
+        fg=FG_DECISION_TEXT if is_decision else (FG_GOLD if is_active_stage else FG_SUB),
         bg=bg,
-        bold=is_active_stage,
+        bold=(is_active_stage or is_decision),
     )
-    if is_quick_pinned:
+    if is_decision:
+        if is_quick_pinned:
+            tx += canvas.put_text(tx, y, "★", fg=FG_GOLD if is_active_stage else FG_CYAN, bg=bg, bold=True)
+        dec_chip_bg = BG_PILL_DECISION_BRIGHT if (anim_tick % 2) == 0 else BG_PILL_DECISION
+        tx += canvas.put_text(tx, y, " ◆ DECIDE ", fg=FG_BOLD, bg=dec_chip_bg, bold=True)
+        tx += canvas.put_text(tx, y, f" {prov_lbl} ", fg=prov_fg, bg=bg, bold=True)
+    elif is_quick_pinned:
         lbl_q = "▶TOP·" if is_active_stage else "★TOP·"
         tx += canvas.put_text(tx, y, lbl_q, fg=FG_GOLD if is_active_stage else FG_CYAN, bg=bg, bold=True)
         tx += canvas.put_text(tx, y, f"{prov_lbl} ", fg=prov_fg, bg=bg, bold=True)
@@ -1642,19 +1705,32 @@ def _draw_minimized_stage_tile(
     # Row 1: Prominent bold white session title across full inner width!
     canvas.put_text(ix, y + 1, s.title, max_w=iw, fg=FG_BOLD if not s.disabled else FG_DIM, bg=bg, bold=not s.disabled)
 
-    # Row 2 & Row 3 (h >= 5): ALWAYS show `> my last prompt` AND `✻ LLM's latest reply` (or live thinking)!
+    # Row 2 & Row 3 (h >= 5): ALWAYS show `> my last prompt` AND decision/question prompt (or latest reply / thinking)!
     if h >= 5:
         user_snip = s.last_user if (s.last_user and s.last_user != "—") else s.summary
-        upw = canvas.put_text(ix, y + 2, "> ", fg=FG_IDLE if not s.disabled else FG_DIM, bg=bg, bold=True)
+        upw = canvas.put_text(ix, y + 2, "> ", fg=FG_DECISION if is_decision else (FG_IDLE if not s.disabled else FG_DIM), bg=bg, bold=True)
         canvas.put_text(
             ix + upw,
             y + 2,
             user_snip,
             max_w=max(1, iw - upw),
-            fg=FG_TEXT if (is_active_stage or hovered) else FG_SUB,
+            fg=FG_TEXT if (is_active_stage or hovered or is_decision) else FG_SUB,
             bg=bg,
         )
-        if is_busy:
+        if is_decision:
+            q_tile_txt = s.decision_prompt or s.pending_question or "Waiting for your decision…"
+            canvas.fill_rect(ix, y + 3, iw, 1, bg=BG_PILL_DECISION)
+            qpw = canvas.put_text(ix, y + 3, "◆ ", max_w=2, fg=FG_DECISION, bg=BG_PILL_DECISION, bold=True)
+            canvas.put_text(
+                ix + qpw,
+                y + 3,
+                q_tile_txt,
+                max_w=max(1, iw - qpw),
+                fg=FG_DECISION_TEXT,
+                bg=BG_PILL_DECISION,
+                bold=True,
+            )
+        elif is_busy:
             spin = _SPINNER_FRAMES[anim_tick % len(_SPINNER_FRAMES)]
             canvas.put_text(
                 ix,
@@ -1677,8 +1753,13 @@ def _draw_minimized_stage_tile(
                 bg=bg,
             )
     elif h == 4:
-        user_snip = s.last_user if (s.last_user and s.last_user != "—") else s.summary
-        canvas.put_text(ix, y + 2, f"> {user_snip}", max_w=iw, fg=FG_SUB, bg=bg)
+        if is_decision:
+            q_tile_txt = s.decision_prompt or s.pending_question or "Waiting for your decision…"
+            canvas.fill_rect(ix, y + 2, iw, 1, bg=BG_PILL_DECISION)
+            canvas.put_text(ix, y + 2, f"◆ {q_tile_txt}", max_w=iw, fg=FG_DECISION_TEXT, bg=BG_PILL_DECISION, bold=True)
+        else:
+            user_snip = s.last_user if (s.last_user and s.last_user != "—") else s.summary
+            canvas.put_text(ix, y + 2, f"> {user_snip}", max_w=iw, fg=FG_SUB, bg=bg)
 
     # Embed copy-paste `/resume <short-id>` on bottom border of every Left Rail card for instant crash recovery!
     _, short_tile_rcmd = _resume_cmd_pair(s)
@@ -2079,10 +2160,15 @@ def _render_stage_manager_body(
                 )
 
     # 2. Draw Embedded Terminal Frame with Status Border (syncing live PTY decision state immediately!)
-    snap_waiting = bool(has_live_pty and getattr(snap, "waiting_decision", False))
+    snap_waiting = bool((has_live_pty and getattr(snap, "waiting_decision", False)) or active.needs_decision)
     snap_auto = bool(active.auto_approve or (has_live_pty and getattr(snap, "auto_approve", False)))
     if snap_waiting and not active.disabled:
-        st_glyph, st_fg, st_pill_bg, stage_border, st_lbl = "⚠", FG_BOLD, BG_PILL_CORAL, FG_CORAL, "NEEDS DECISION"
+        pulse_st = (vs.anim_tick % 2) == 0
+        st_glyph = "◆"
+        st_fg = FG_BOLD
+        st_pill_bg = BG_PILL_DECISION_BRIGHT if pulse_st else BG_PILL_DECISION
+        stage_border = BORDER_DECISION_PULSE if pulse_st else BORDER_DECISION
+        st_lbl = "NEEDS DECISION"
     else:
         st_glyph, st_fg, st_pill_bg, stage_border, _c_bg, st_lbl = _status_theme(
             active, selected=True, anim_tick=vs.anim_tick

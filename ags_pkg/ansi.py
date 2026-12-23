@@ -61,6 +61,16 @@ BORDER_IDLE_SEL = "#60a5fa"
 BG_CARD_IDLE = "#0c111a"
 BG_PILL_IDLE = "#10213d"
 
+# 4th High-Salience Status Theme: Needs User Decision / Question (Vivid Pulsing Magenta-Rose)
+FG_DECISION = "#ff4d94"
+FG_DECISION_TEXT = "#ffd6e8"
+BORDER_DECISION = "#e11d74"
+BORDER_DECISION_PULSE = "#ff5ca8"
+BORDER_DECISION_SEL = "#ff80bf"
+BG_CARD_DECISION = "#1c0b16"
+BG_PILL_DECISION = "#3d0e26"
+BG_PILL_DECISION_BRIGHT = "#831843"
+
 # Distinct Provider Identity Colors (agy = Electric Aqua-Cyan, claude = Warm Terracotta, codex = Neon Amethyst, pi = Phosphor Lime)
 FG_AGY = "#22d3ee"
 BG_PILL_AGY = "#0a252e"

@@ -59,7 +59,7 @@ var (
 	ynPromptRe       = regexp.MustCompile(`(?:\[y/n\]|\[Y/n\]|\[y/N\]|\(y/n\)|\(Y/n\)|\(y/N\))`)
 	approvalHeaderRe = regexp.MustCompile(`(?i)(?:Do you want to (?:proceed|run|make this edit|create|delete|execute|allow)|Allow (?:this |once|always|command|tool|Qwen4|execution|edit|write|bash)|Approve (?:this |command|tool|execution)|Permission required|Run (?:this )?command\?|Execute (?:this )?command\?|Waiting for (?:your )?approval|Destructive Command Guard|Yes,\s*and don't ask again|Yes,\s*allow)`)
 	menuChoiceRe     = regexp.MustCompile(`(?i)(?:^\s*[❯›▶>]\s*(?:1\.?\s*)?(?:Yes|Allow|Proceed|Approve|Run)\b|^\s*1\.\s*(?:Yes|Allow|Proceed|Approve)\b|\bAllow once\b|\bAlways allow\b)`)
-	questionUIRe     = regexp.MustCompile(`(?i)(?:Select an option|Choose an option|Use arrow keys to select|Enter to confirm.*Esc to cancel)`)
+	questionUIRe     = regexp.MustCompile(`(?i)(?:Select an option|Choose an option|Use arrow keys to select|Enter to (?:confirm|select)|↑/↓ to navigate|Space to toggle|Type something\.{0,3}|Submit answers?\b|\(Recommended\))`)
 	cmdExtractRe     = regexp.MustCompile(`(?i)(?:command|run|execute|allow|edit|write)\s*[:(]\s*([^\n]{3,90})`)
 )
 

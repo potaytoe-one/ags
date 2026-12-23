@@ -824,6 +824,9 @@ def run_tui(initial_view: str = "grid") -> int:
     prev_question_cids: set[str] = {
         s.conversation_id for s in all_sessions if s.pending_question and not s.disabled
     }
+    prev_decision_cids: set[str] = {
+        s.conversation_id for s in all_sessions if s.needs_decision and not s.disabled
+    }
 
     def _is_pty_daemon_alive(sock_p: str) -> bool:
         if not sock_p:
@@ -905,10 +908,13 @@ def run_tui(initial_view: str = "grid") -> int:
             except (OSError, ValueError):
                 pass
 
-    def set_toast(msg: str, kind: str = "ok", duration: float = 4.8) -> None:
+    def set_toast(
+        msg: str, kind: str = "ok", duration: float = 4.8, target_cid: str = ""
+    ) -> None:
         nonlocal toast_expire, dirty
         vs.toast_msg = msg
         vs.toast_kind = kind
+        vs.toast_cid = target_cid
         toast_expire = time.monotonic() + duration
         dirty = True
 
@@ -1102,6 +1108,13 @@ def run_tui(initial_view: str = "grid") -> int:
             if s.conversation_id in state.engaged_ts:
                 s.last_engaged_ts = max(s.last_engaged_ts, float(state.engaged_ts[s.conversation_id]))
             s.sending_prompt = bg_manager.is_running(s.conversation_id)
+            pty_wait_live = bool(m and getattr(m, "waiting_decision", False))
+            pty_dec_txt = str(getattr(m, "decision_text", "") or "").strip() if m else ""
+            s.auto_approve = (
+                (s.conversation_id in state.auto_approve)
+                or (s.short_id in state.auto_approve)
+                or bool(m and getattr(m, "auto_approve", False))
+            )
             if s.mux_backend == "pty":
                 sock_live_p = TABS_DIR / f"{s.short_id}.sock"
                 real_meta_p = (
@@ -1114,6 +1127,11 @@ def run_tui(initial_view: str = "grid") -> int:
                     try:
                         pmd = json.loads(meta_live_p.read_text(encoding="utf-8"))
                         p_out = float(pmd.get("last_out_ts") or 0.0)
+                        if pmd.get("waiting_decision"):
+                            pty_wait_live = True
+                            pty_dec_txt = str(pmd.get("decision_text") or pty_dec_txt).strip()
+                        elif "waiting_decision" in pmd:
+                            pty_wait_live = False
                         # Only fall back to raw PTY stdout timestamp for brand-new synthetic sessions without a JSONL file yet;
                         # real sessions use actual conversation transcript timestamps so SIGWINCH redraws never spoof activity!
                         if p_out > 0 and not s.transcript_path:
@@ -1123,10 +1141,18 @@ def run_tui(initial_view: str = "grid") -> int:
                         recently_resized_or_attached = (
                             (now_m_chk - last_stage_switch_or_resize_mono) < 2.5 and not stage_visit_engaged
                         )
-                        if pmd.get("busy") and not recently_typing and not recently_resized_or_attached:
+                        if pmd.get("busy") and not recently_typing and not recently_resized_or_attached and not pty_wait_live:
                             s.is_thinking = True
                     except (OSError, ValueError):
                         pass
+            q_wait_live = bool(s.is_live and s.pending_question and s.question_kind in ("tool", "approval"))
+            s.needs_decision = bool((pty_wait_live or q_wait_live) and s.is_live and not s.disabled)
+            if s.needs_decision:
+                s.decision_prompt = pty_dec_txt or s.pending_question or "Waiting for your decision"
+                if s.active_subagents == 0 and not s.sending_prompt:
+                    s.is_thinking = False
+            else:
+                s.decision_prompt = ""
             if s.sending_prompt:
                 job = bg_manager.jobs.get(s.conversation_id)
                 if job:
@@ -1142,7 +1168,7 @@ def run_tui(initial_view: str = "grid") -> int:
             if s.conversation_id in state.custom_names:
                 s.title = state.custom_names[s.conversation_id]
 
-        all_sessions = arrange_sessions_with_pins(all_sessions, state.pinned_slots)
+        all_sessions = arrange_sessions_with_pins(all_sessions, state.pinned_slots, vs.manual_order)
         if sel_cid:
             new_vis = _filter_sessions(all_sessions, vs, state.pinned_slots)
             for ni, ns in enumerate(new_vis):
@@ -2635,18 +2661,48 @@ def run_tui(initial_view: str = "grid") -> int:
                 "ok",
                 3.2,
             )
+        elif action == "jump_to_decision":
+            target_dcid = str(payload or vs.toast_cid or "").strip()
+            jump_i = -1
+            if target_dcid:
+                for vi, vs_s in enumerate(visible):
+                    if vs_s.conversation_id == target_dcid or vs_s.short_id == short_session_key(target_dcid):
+                        jump_i = vi
+                        break
+            if jump_i < 0:
+                for vi, vs_s in enumerate(visible):
+                    if vs_s.needs_decision and vs_s.is_live and not vs_s.disabled:
+                        jump_i = vi
+                        break
+            if jump_i >= 0:
+                enter_stage_for(jump_i, visible)
+                set_toast(f"◆ Opened [{jump_i + 1}] '{visible[jump_i].title}' awaiting your decision", "decision", 3.2, visible[jump_i].conversation_id)
         elif action == "toggle_only_questions":
-            vs.only_questions = not vs.only_questions
-            vs.selected_idx = 0
-            vs.scroll_row = 0
-            vs.follow_selection = True
-            set_toast(
-                "? Filtering to sessions asking a question"
-                if vs.only_questions
-                else "✓ Showing all sessions",
-                "ok",
-                2.5,
-            )
+            waiting_idxs = [
+                vi for vi, vs_s in enumerate(visible)
+                if vs_s.needs_decision and vs_s.is_live and not vs_s.disabled
+            ]
+            if vs.view_mode == "stage" and waiting_idxs:
+                nxt_wi = next((wi for wi in waiting_idxs if wi > vs.selected_idx), waiting_idxs[0])
+                enter_stage_for(nxt_wi, visible)
+                set_toast(
+                    f"◆ Jumped to [{nxt_wi + 1}] '{visible[nxt_wi].title}'",
+                    "decision",
+                    3.0,
+                    visible[nxt_wi].conversation_id,
+                )
+            else:
+                vs.only_questions = not vs.only_questions
+                vs.selected_idx = 0
+                vs.scroll_row = 0
+                vs.follow_selection = True
+                set_toast(
+                    "◆ Filtering to sessions waiting on your decision/question"
+                    if vs.only_questions
+                    else "✓ Showing all sessions",
+                    "ok",
+                    2.5,
+                )
         elif action == "start_search":
             vs.input_mode = "search"
             vs.input_buf = vs.search_query
@@ -2768,10 +2824,12 @@ def run_tui(initial_view: str = "grid") -> int:
 
                 live_stage_active = bool(vs.view_mode == "stage" and active_pty_sock)
                 any_thinking = bg_manager.active_count() > 0 or any(s.is_thinking for s in all_sessions)
+                any_decision = any(s.needs_decision and s.is_live and not s.disabled for s in all_sessions)
                 # In live Stage with Full Zoom (or narrow window without side rails), skip useless 4Hz card spinner redraws!
                 stage_shows_rails = (not vs.stage_zoom) and shutil.get_terminal_size((120, 36)).columns >= 88
-                need_spinner_tick = any_thinking and ((not live_stage_active) or stage_shows_rails)
-                if need_spinner_tick and (now_mono - last_anim_step) >= 0.36:
+                need_spinner_tick = (any_thinking or any_decision) and ((not live_stage_active) or stage_shows_rails or any_decision)
+                anim_cadence = 0.36 if any_thinking else 0.55
+                if need_spinner_tick and (now_mono - last_anim_step) >= anim_cadence:
                     last_anim_step = now_mono
                     vs.anim_tick = (vs.anim_tick + 1) % 64
                     for s in all_sessions:
@@ -2781,14 +2839,12 @@ def run_tui(initial_view: str = "grid") -> int:
                                 s.active_turn_elapsed = max(0.0, time.time() - job.started_at)
                     dirty = True
 
-                # Calm, rock-solid background refresh cadence:
-                #   - While inside a live embedded terminal: only light status check every 4.5s (heavy SQLite reload every 15s)
-                #   - On the Overview Board: every 2.0s (busy) or 3.5s (idle), heavy SQLite reload every 6.0s
-                typing_active = live_stage_active and (now_mono - last_pty_keystroke_mono) < 2.5
-                poll_interval = 4.5 if live_stage_active else (2.0 if any_thinking else 3.5)
+                # Responsive background refresh cadence (light JSON check takes <0.5ms, heavy SQLite reload every 5-12s)
+                typing_active = live_stage_active and (now_mono - last_pty_keystroke_mono) < 2.2
+                poll_interval = (1.8 if (any_thinking or any_decision) else 3.0) if live_stage_active else (1.8 if (any_thinking or any_decision) else 3.2)
                 if (not typing_active) and (now_mono - last_bg_poll >= poll_interval):
                     last_bg_poll = now_mono
-                    heavy_interval = 15.0 if live_stage_active else (5.0 if any_thinking else 9.0)
+                    heavy_interval = (6.0 if (any_thinking or any_decision) else 12.0) if live_stage_active else (4.5 if (any_thinking or any_decision) else 8.5)
                     do_heavy_reload = (now_mono - last_heavy_reload_mono) >= heavy_interval
                     if do_heavy_reload:
                         last_heavy_reload_mono = now_mono
@@ -2851,15 +2907,16 @@ def run_tui(initial_view: str = "grid") -> int:
                     )
                     now_busy_cids: set[str] = set()
                     now_q_cids: set[str] = set()
+                    now_dec_cids: set[str] = set()
                     alerted_sess: tuple[SessionRecord, str] | None = None
                     for s_al in all_sessions:
                         if s_al.disabled or s_al.is_archived:
                             continue
                         scid = s_al.conversation_id
                         is_b = bool(s_al.is_thinking or s_al.sending_prompt or s_al.session_state == "busy")
-                        if is_b:
+                        if is_b and not s_al.needs_decision:
                             now_busy_cids.add(scid)
-                        elif scid in prev_busy_cids and s_al.session_state == "completed":
+                        elif scid in prev_busy_cids and s_al.session_state == "completed" and not s_al.needs_decision:
                             if scid == focused_stage_cid and scid == stage_visit_cid:
                                 # Turn completed while user has this chat open: mark as unengaged completed response
                                 # so clicking away without sending another prompt settles it cleanly to IDLE (blue)!
@@ -2867,28 +2924,47 @@ def run_tui(initial_view: str = "grid") -> int:
                                 stage_visit_engaged = False
                             elif scid != focused_stage_cid and alerted_sess is None:
                                 alerted_sess = (s_al, "completed")
-                        if s_al.needs_decision or s_al.pending_question:
+                        if s_al.needs_decision:
+                            now_dec_cids.add(scid)
+                            if scid not in prev_decision_cids and scid != focused_stage_cid:
+                                alerted_sess = (s_al, "decision")
+                        elif s_al.pending_question:
                             now_q_cids.add(scid)
-                            if scid not in prev_question_cids and scid != focused_stage_cid:
+                            if scid not in prev_question_cids and scid != focused_stage_cid and alerted_sess is None:
                                 alerted_sess = (s_al, "question")
                     prev_busy_cids = now_busy_cids
                     prev_question_cids = now_q_cids
+                    prev_decision_cids = now_dec_cids
                     if alerted_sess is not None:
                         al_s, al_kind = alerted_sess
-                        q_desc_al = al_s.decision_prompt or al_s.pending_question
+                        q_desc_al = al_s.decision_prompt or al_s.pending_question or "Waiting for your input"
                         sub_al = (
-                            f"Waiting on you: {q_desc_al[:72]}"
-                            if al_kind == "question"
+                            f"Decision needed: {q_desc_al[:72]}"
+                            if al_kind in ("decision", "question")
                             else "Finished task & waiting for you"
                         )
                         send_completion_notification(al_s.title, sub_al, mode=state.notify_mode)
-                        if state.notify_mode != "off" and not vs.toast_msg and not vs.input_mode:
-                            set_toast(
-                                f"✦ '{al_s.title}' ({al_s.provider}) {('paused for your decision!' if al_kind == 'question' else 'finished its turn!')}",
-                                "warn" if al_kind == "question" else "ok",
-                                4.5,
-                            )
-                            was_dirty = True
+                        if state.notify_mode != "off" and not vs.input_mode:
+                            if al_kind == "decision":
+                                al_idx = next(
+                                    (vi + 1 for vi, vs_i in enumerate(cur_vis_chk) if vs_i.conversation_id == al_s.conversation_id),
+                                    0,
+                                )
+                                idx_pref = f"[{al_idx}] " if al_idx > 0 else ""
+                                set_toast(
+                                    f"◆ DECIDE {idx_pref}{al_s.title}: {q_desc_al[:36]}",
+                                    "decision",
+                                    7.5,
+                                    target_cid=al_s.conversation_id,
+                                )
+                                was_dirty = True
+                            elif not vs.toast_msg:
+                                set_toast(
+                                    f"✦ '{al_s.title}' ({al_s.provider}) {('asked a question!' if al_kind == 'question' else 'finished its turn!')}",
+                                    "warn" if al_kind == "question" else "ok",
+                                    4.5,
+                                )
+                                was_dirty = True
                     new_sig = [
                         (
                             s.conversation_id,

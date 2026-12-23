@@ -66,7 +66,17 @@ _MENU_CHOICE_RE = re.compile(
     re.IGNORECASE,
 )
 _QUESTION_UI_RE = re.compile(
-    r"(?:Select an option|Choose an option|Use arrow keys to select|Enter to confirm.*Esc to cancel)",
+    r"(?:"
+    r"Select an option|"
+    r"Choose an option|"
+    r"Use arrow keys to select|"
+    r"Enter to (?:confirm|select)|"
+    r"↑\/↓ to navigate|"
+    r"Space to toggle|"
+    r"Type something\.{0,3}|"
+    r"Submit answers?\b|"
+    r"\(Recommended\)"
+    r")",
     re.IGNORECASE,
 )
 _CMD_EXTRACT_RE = re.compile(
