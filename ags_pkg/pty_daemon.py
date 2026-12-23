@@ -751,8 +751,10 @@ def run_daemon(
     parent_cid: str = "",
     respawn_parent_cid: str = "",
     respawn_parent_title: str = "",
+    auto_approve: bool = False,
 ) -> int:
-    """Run detached background PTY server hosting `agy` or `claude`."""
+    """Run detached background PTY server hosting `agy`, `claude`, `codex`, or `pi`."""
+    from .safeguard import check_dangerous_approval, detect_vt_decision_prompt, ensure_auto_safe_shim_dir
     if workspace and os.path.isdir(workspace):
         os.chdir(workspace)
 
@@ -776,6 +778,8 @@ def run_daemon(
 
     cmd: list[str] = [bin_path]
     if provider == "claude":
+        if auto_approve:
+            cmd.append("--dangerously-skip-permissions")
         if cid:
             cmd.extend(["--resume", cid])
             if fork_session:
@@ -786,20 +790,23 @@ def run_daemon(
         if initial_prompt:
             cmd.append(initial_prompt)
     elif provider == "codex":
+        cx_flags = ["--no-daemon", "--no-alt-screen"]
+        if auto_approve:
+            cx_flags.append("--full-auto")
         if cid and fork_session:
-            cmd.extend(["fork", "--no-daemon", "--no-alt-screen"])
+            cmd.extend(["fork", *cx_flags])
             for d in extra_dirs or []:
                 if d and os.path.isdir(d):
                     cmd.extend(["--add-dir", d])
             cmd.append(cid)
         elif cid:
-            cmd.extend(["resume", "--no-daemon", "--no-alt-screen"])
+            cmd.extend(["resume", *cx_flags])
             for d in extra_dirs or []:
                 if d and os.path.isdir(d):
                     cmd.extend(["--add-dir", d])
             cmd.append(cid)
         else:
-            cmd.extend(["--no-daemon", "--no-alt-screen"])
+            cmd.extend(cx_flags)
             for d in extra_dirs or []:
                 if d and os.path.isdir(d):
                     cmd.extend(["--add-dir", d])
@@ -817,6 +824,8 @@ def run_daemon(
         if initial_prompt:
             cmd.append(initial_prompt)
     else:
+        if auto_approve:
+            cmd.append("--dangerously-skip-permissions")
         if cid:
             cmd.extend(["--conversation", cid])
         for d in extra_dirs or []:
@@ -847,6 +856,11 @@ def run_daemon(
         os.environ["TERM"] = "xterm-256color"
         os.environ["COLORTERM"] = "truecolor"
         os.environ.pop("NO_COLOR", None)
+        if auto_approve:
+            safebin = ensure_auto_safe_shim_dir()
+            os.environ["AGS_AUTO_SAFE"] = "1"
+            if safebin:
+                os.environ["PATH"] = safebin + os.pathsep + os.environ.get("PATH", "")
         _set_winsize(0, cols, rows)
         os.execvp(cmd[0], cmd)
         os._exit(127)
@@ -878,6 +892,11 @@ def run_daemon(
     auto_slash_sent_ts = 0.0
     resolved_at_ts = 0.0
     parent_respawned = not bool(respawn_parent_cid)
+    auto_approve_enabled = bool(auto_approve)
+    waiting_decision = False
+    decision_text = ""
+    last_decision_check_mono = 0.0
+    last_auto_approve_ts = 0.0
 
     def _active_raw_clients() -> list[_RpcConn]:
         return [c for c in conns.values() if c.raw_mode]
@@ -915,6 +934,9 @@ def run_daemon(
             "last_out_ts": last_out_ts,
             "last_in_ts": last_in_ts,
             "busy": is_busy_now,
+            "waiting_decision": waiting_decision,
+            "decision_text": decision_text,
+            "auto_approve": auto_approve_enabled,
             "daemon": True,
         }
         payload = json.dumps(meta)
@@ -1014,6 +1036,37 @@ def run_daemon(
                 recent_out_bytes = int(recent_out_bytes * 0.35)
                 recent_window_ts = now_m
                 if last_out_ts > 0 and (now_wall - last_out_ts) < 4.0:
+                    _write_meta()
+
+            # Detect paused tool-approval / decision prompts & apply safeguarded Auto-Approve when armed
+            if first_out_ts > 0 and (now_m - last_decision_check_mono) >= 0.32:
+                last_decision_check_mono = now_m
+                if not _is_genuinely_busy(now_wall) and (now_wall - last_out_ts) >= 0.45:
+                    all_nonblank = [
+                        ln
+                        for ln in ("".join(c[0] for c in vt.grid[r] if c[0]).strip() for r in range(vt.rows))
+                        if ln
+                    ]
+                    tail_rows = all_nonblank[-16:]
+                    is_wait, d_txt, app_keys = detect_vt_decision_prompt(tail_rows, provider=provider)
+                    if is_wait and auto_approve_enabled and app_keys:
+                        danger_reason = check_dangerous_approval(tail_rows)
+                        if danger_reason:
+                            d_txt = f"SAFEGUARD PAUSED ({danger_reason}): {d_txt}"
+                        elif (now_wall - last_auto_approve_ts) >= 1.4:
+                            _write_all(master_fd, app_keys.encode("utf-8"))
+                            last_auto_approve_ts = now_wall
+                            last_in_ts = now_wall
+                            last_submit_ts = now_wall
+                            is_wait = False
+                            d_txt = ""
+                    if is_wait != waiting_decision or d_txt != decision_text:
+                        waiting_decision = is_wait
+                        decision_text = d_txt
+                        _write_meta()
+                elif waiting_decision:
+                    waiting_decision = False
+                    decision_text = ""
                     _write_meta()
 
             if pending_resize is not None:
@@ -1325,6 +1378,27 @@ def run_daemon(
                             _request_resize_pty(int(req.get("cols") or vt.cols), int(req.get("rows") or vt.rows))
                         _sock_sendall(conn.sock, b'{"ok":true}\n')
 
+                    elif act == "set_auto_approve":
+                        auto_approve_enabled = bool(req.get("enabled", False))
+                        last_decision_check_mono = 0.0
+                        _write_meta()
+                        _sock_sendall(
+                            conn.sock,
+                            (json.dumps({"ok": True, "auto_approve": auto_approve_enabled}) + "\n").encode("utf-8"),
+                        )
+
+                    elif act == "shutdown":
+                        _sock_sendall(conn.sock, b'{"ok":true}\n')
+                        keep_running = False
+                        try:
+                            os.killpg(child_pid, signal.SIGTERM)
+                        except OSError:
+                            try:
+                                os.kill(child_pid, signal.SIGTERM)
+                            except OSError:
+                                pass
+                        break
+
                     elif act == "detach_kick":
                         kicked_ttys: list[str] = []
                         for r_fd, r_c in list(conns.items()):
@@ -1357,6 +1431,9 @@ def run_daemon(
                                 "detached": bool(ext_raw),
                                 "detached_tty": ext_raw[-1].tty_path if ext_raw else "",
                                 "busy": is_busy_stream,
+                                "waiting_decision": waiting_decision,
+                                "decision_text": decision_text,
+                                "auto_approve": auto_approve_enabled,
                                 "last_out_ts": last_out_ts,
                                 "last_in_ts": last_in_ts,
                                 "sb_len": len(vt.scrollback),
@@ -1390,6 +1467,9 @@ def run_daemon(
                                 "detached": bool(ext_raw),
                                 "detached_tty": ext_raw[-1].tty_path if ext_raw else "",
                                 "busy": is_busy_stream,
+                                "waiting_decision": waiting_decision,
+                                "decision_text": decision_text,
+                                "auto_approve": auto_approve_enabled,
                                 "last_out_ts": last_out_ts,
                                 "last_in_ts": last_in_ts,
                                 "rle": rle_rows,
@@ -1600,6 +1680,9 @@ class PtySnapshot:
     detached: bool = False
     detached_tty: str = ""
     busy: bool = False
+    waiting_decision: bool = False
+    decision_text: str = ""
+    auto_approve: bool = False
     last_out_ts: float = 0.0
     last_in_ts: float = 0.0
     rle_rows: list[RowRuns] = field(default_factory=list)
@@ -1638,6 +1721,9 @@ class EmbeddedPtyClient:
         self._meta_detached: bool = False
         self._meta_detached_tty: str = ""
         self._meta_busy: bool = False
+        self._meta_waiting_decision: bool = False
+        self._meta_decision_text: str = ""
+        self._meta_auto_approve: bool = False
         self._meta_last_out_ts: float = 0.0
         self._meta_last_in_ts: float = 0.0
         self._stable_cx: int = 0
@@ -1886,6 +1972,9 @@ class EmbeddedPtyClient:
         self._meta_detached = is_ext_det
         self._meta_detached_tty = tty_raw if is_ext_det else ""
         self._meta_busy = bool(md.get("busy", False))
+        self._meta_waiting_decision = bool(md.get("waiting_decision", False))
+        self._meta_decision_text = str(md.get("decision_text") or "").strip()
+        self._meta_auto_approve = bool(md.get("auto_approve", False))
         self._meta_last_out_ts = float(md.get("last_out_ts") or 0.0)
         self._meta_last_in_ts = float(md.get("last_in_ts") or 0.0)
 
@@ -2595,6 +2684,14 @@ class EmbeddedPtyClient:
                 eff_cx = min(max(0, self._pre_resize_cursor[0]), max(0, vt.cols - 1))
                 eff_cy = min(max(0, self._pre_resize_cursor[1]), max(0, vt.rows - 1))
                 eff_cvis = True
+        eff_wait = self._meta_waiting_decision
+        eff_dtxt = self._meta_decision_text
+        if not eff_wait and not self._meta_busy and rx_quiet_sec >= 0.75 and rle_rows:
+            from .safeguard import detect_vt_decision_prompt
+
+            tail_ln = [ln for ln in ("".join(str(seg[0]) for seg in rr).strip() for rr in rle_rows) if ln][-16:]
+            eff_wait, eff_dtxt, _ = detect_vt_decision_prompt(tail_ln, provider=self._expected_provider or "agy")
+
         snap = PtySnapshot(
             ok=True,
             alive=True,
@@ -2613,6 +2710,9 @@ class EmbeddedPtyClient:
             detached=self._meta_detached,
             detached_tty=self._meta_detached_tty,
             busy=self._meta_busy,
+            waiting_decision=eff_wait,
+            decision_text=eff_dtxt,
+            auto_approve=self._meta_auto_approve,
             last_out_ts=self._meta_last_out_ts,
             last_in_ts=self._meta_last_in_ts,
             rle_rows=rle_rows,
@@ -2847,6 +2947,18 @@ class EmbeddedPtyClient:
             prev.detached = is_det_u
             prev.detached_tty = det_tty_u if is_det_u else ""
             prev.busy = bool(res.get("busy"))
+            if "waiting_decision" in res:
+                prev.waiting_decision = bool(res.get("waiting_decision"))
+                prev.decision_text = str(res.get("decision_text") or "")
+            elif not prev.busy and out_age_s >= 0.75 and prev.rle_rows:
+                from .safeguard import detect_vt_decision_prompt
+
+                tail_u = [ln for ln in ("".join(str(seg[0]) for seg in rr).strip() for rr in prev.rle_rows) if ln][-16:]
+                prev.waiting_decision, prev.decision_text, _ = detect_vt_decision_prompt(
+                    tail_u, provider=self._expected_provider or "agy"
+                )
+            if "auto_approve" in res:
+                prev.auto_approve = bool(res.get("auto_approve"))
             prev.last_out_ts = float(res.get("last_out_ts") or prev.last_out_ts)
             prev.last_in_ts = float(res.get("last_in_ts") or prev.last_in_ts)
             sb_u = int(res.get("sb_len") or prev.scrollback_len)
@@ -2898,6 +3010,21 @@ class EmbeddedPtyClient:
                 eff_cy = min(max(0, self._pre_resize_cursor[1]), max(0, snap_rows - 1))
                 eff_cvis = True
 
+        busy_snap = bool(res.get("busy", False))
+        if "waiting_decision" in res:
+            wait_snap = bool(res.get("waiting_decision", False))
+            dtxt_snap = str(res.get("decision_text") or "")
+        elif not busy_snap and out_age_s >= 0.75 and rle_rpc:
+            from .safeguard import detect_vt_decision_prompt
+
+            tail_r = [ln for ln in ("".join(str(seg[0]) for seg in rr).strip() for rr in rle_rpc) if ln][-16:]
+            wait_snap, dtxt_snap, _ = detect_vt_decision_prompt(
+                tail_r, provider=self._expected_provider or "agy"
+            )
+        else:
+            wait_snap = False
+            dtxt_snap = ""
+
         snap = PtySnapshot(
             ok=True,
             alive=True,
@@ -2919,13 +3046,28 @@ class EmbeddedPtyClient:
                 if (bool(res.get("detached", False)) and _is_real_external_tty(str(res.get("detached_tty") or "")))
                 else ""
             ),
-            busy=bool(res.get("busy", False)),
+            busy=busy_snap,
+            waiting_decision=wait_snap,
+            decision_text=dtxt_snap,
+            auto_approve=bool(res.get("auto_approve", False)),
             last_out_ts=float(res.get("last_out_ts") or 0.0),
             last_in_ts=float(res.get("last_in_ts") or 0.0),
             rle_rows=rle_rpc,
         )
         self.last_snap = snap
         return snap
+
+
+def set_daemon_auto_approve(sock_path: str, enabled: bool) -> bool:
+    """Send live out-of-band `set_auto_approve` RPC to a running PTY daemon without disturbing active streams."""
+    if not sock_path or not os.path.exists(sock_path):
+        return False
+    cli = EmbeddedPtyClient()
+    if not cli.ensure_connected(sock_path):
+        return False
+    res = cli._rpc({"action": "set_auto_approve", "enabled": bool(enabled)})
+    cli.close()
+    return bool(res and res.get("ok"))
 
 
 def spawn_pty_daemon(
@@ -2944,6 +3086,7 @@ def spawn_pty_daemon(
     respawn_parent_cid: str = "",
     respawn_parent_title: str = "",
     wait_ready: bool = True,
+    auto_approve: bool = False,
 ) -> tuple[bool, str, str]:
     """Spawn a detached background `pty_daemon` process and wait (~20-60ms) until its `.sock` is ready.
 
@@ -3031,6 +3174,8 @@ def spawn_pty_daemon(
         cmd.extend(["--prompt", initial_prompt])
     if fork_session:
         cmd.append("--fork-session")
+    if auto_approve:
+        cmd.append("--auto-approve")
     if auto_slash:
         cmd.extend(["--auto-slash", auto_slash])
     if parent_cid:
@@ -3091,6 +3236,7 @@ def main(argv: list[str] | None = None) -> int:
     ps.add_argument("--cols", type=int, default=84)
     ps.add_argument("--rows", type=int, default=30)
     ps.add_argument("--fork-session", action="store_true")
+    ps.add_argument("--auto-approve", action="store_true")
     ps.add_argument("--auto-slash", default="")
     ps.add_argument("--parent-cid", default="")
     ps.add_argument("--respawn-parent-cid", default="")
@@ -3120,6 +3266,7 @@ def main(argv: list[str] | None = None) -> int:
             parent_cid=args.parent_cid,
             respawn_parent_cid=args.respawn_parent_cid,
             respawn_parent_title=args.respawn_parent_title,
+            auto_approve=args.auto_approve,
         )
     return run_attach_client(args.sock, title=args.title, provider=args.provider)
 

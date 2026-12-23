@@ -18,15 +18,18 @@ Agent CLIs (`agy`, `claude`, `codex`, `pi`) give you raw speed, filesystem groun
 2. **Terminal Tab Chaos & Mismatched Windows:**
    - **The problem:** Once you have 10+ terminal tabs open, every tab looks identical — you forget which tab belongs to which repo, which agent asked a question 20 minutes ago, and which CLI harness is running where.
    - **How `ags` solves it:** A fixed **Overview Bento Grid** with prominent custom titles, instant color-coded harness differentiation (**`agy`** cyan · **`claude`** terracotta · **`codex`** violet · **`pi`** phosphor-lime), **your last prompt (`>`)**, **the agent's latest reply**, and `@programmergrind`-inspired **live thinking progress (`✻`)** right on the card.
-3. **Status at a Glance (Zero Guesswork):**
-   - **Amber / Orange (`✻ BUSY`):** Actively thinking, streaming, or executing tools.
-   - **Green (`● COMPLETED`):** Finished a task (<24h) and waiting for your review (with optional `!` terminal bell or OS desktop alerts when background turns complete or ask a question).
+3. **Status at a Glance (Zero Guesswork — Including Subagents & Approval Pauses):**
+   - **Coral / Alert (`⚠ NEEDS DECISION`):** Immediately flags sessions paused on a tool/command approval prompt or interactive question (`Q` filters directly to waiting sessions).
+   - **Amber / Orange (`✻ BUSY` / `✻ BUSY · N SUBS`):** Tracks both the main session *and* any spawned background subagents (`agy` `invoke_subagent` & Claude Task subagents), staying busy until all child agents finish.
+   - **Green (`● COMPLETED`):** Finished a task (<24h) and waiting for your review (with optional `!` terminal bell or OS desktop alerts when background turns complete or pause for a decision).
    - **Blue (`● IDLE`):** Not engaged with in 24 hours — *or* a Green completed chat you clicked into to inspect and clicked away from without engaging, so reviewed chats settle cleanly out of your attention queue.
-   - **Sequential Pinning (`◈ #1, #2, #3…`) & 72-Hour Auto-Archive Vault (`z`):** Pin core workstreams in exact pin order so they never move or auto-archive, while unpinned chats inactive for >72h tidy themselves into the Archive Vault.
-4. **Apple Stage Manager inside Your Terminal (~4 MB/session vs 1.5 GB Electron IDEs):**
-   - Pressing **`Enter`** focuses the selected chat in **Highlight View** — a live, interactive embedded VT100/ConPTY terminal in the center (~75% width) flanked by a recency-sorted **Left Queue** (~25% width) + optional **`★ TOP`** starred slot.
-   - **`Esc` stays 100% inside the agent** (closing `/usage` or cancelling a turn never kicks you back to the board; **`Ctrl+B`** returns to the Board), with smooth trackpad scrollback, drag-to-copy, `Cmd+V`/`Ctrl+V` paste, Finder/Explorer file attach (`Ctrl+A` or drag-and-drop), pop-out to a native OS terminal window (`Option+O` / `Alt+O`), and instant dock-back (`Ctrl+D`).
-5. **Non-Disruptive Forking, Cross-CLI Handoffs & Isolated Git Worktrees (`Ctrl+F`):**
+   - **Sequential Pinning (`◈ #1, #2, #3…`), Manual Reordering (`< / >` or `⌥⇧↑/↓`), & 72-Hour Auto-Archive Vault (`z`):** Pin core workstreams, rearrange listed session order anytime, and jump directly to any running session `[1]..[9]` via `⌥↑/↓`, `^1..9` / `Esc+1..9`, or `1..9` on the Board.
+4. **Safeguarded True Auto-Approve (`⚡ AUTO-SAFE`, `^S` in Terminal / `u` on Board):**
+   - Hot-toggles `--dangerously-skip-permissions` (`agy` / `claude`) or `--full-auto` (`codex`) **live on ongoing sessions** while enforcing `ags`'s two-layer destructive-command safeguards (`AGS_AUTO_SAFE=1` OS command shims + live VT prompt denylist blocking `rm -rf /|~`, `git reset --hard`, `git clean -f`, `git push --force`, raw `/dev/` writes, and `curl|sh`).
+5. **Apple Stage Manager inside Your Terminal (~4 MB/session vs 1.5 GB Electron IDEs):**
+   - Pressing **`Enter`** focuses the selected chat in **Highlight View** — a single sleek **Left Rail** paired with a full-width interactive embedded VT100/ConPTY terminal on the right (zero wasted right-hand space).
+   - **`Esc` stays 100% inside the agent** (**`Ctrl+B`** returns to the Board), with smooth trackpad scrollback, drag-to-copy, `Cmd+V`/`Ctrl+V` paste, Finder/Explorer file attach (`Ctrl+A` or drag-and-drop), pop-out (`Option+O`), active-work-guarded external terminal docking (`Ctrl+D` with **Auto-Dock When Idle**), and `ags wrap <agy|claude|codex|pi>` for zero-interruption external terminal wrapping.
+6. **Non-Disruptive Forking, Cross-CLI Handoffs & Isolated Git Worktrees (`Ctrl+F`):**
    - Branch an active conversation **without interrupting or restarting the main running chat**, optionally **hand off full conversation context across providers (`agy` ↔ `claude` ↔ `codex` ↔ `pi`)** when you hit rate limits or want a second model's take (or hand off to a self-hosted GPU model via `pi`), and check **`☑ Isolated Git Worktree + Branch`** (`Ctrl+T`) so parallel forks edit sibling `<repo>-wt-<slug>` directories (`⎇ branch +NΔ`) without stomping on each other's files.
 
 ---

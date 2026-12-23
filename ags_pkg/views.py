@@ -115,6 +115,10 @@ class ViewState:
     new_provider: str = "agy"     # "agy" | "claude" | "codex" | "pi"
     fork_provider: str = ""       # "" (same as source) | "agy" | "claude" | "codex" | "pi"
     use_worktree: bool = False    # Isolate forked/new session in a dedicated Git worktree + branch
+    new_auto_approve: bool = False  # Launch new/forked session with safeguarded Auto-Approve (^S)
+    pending_auto_dock_cids: set[str] | None = None  # External sessions queued to auto-dock once idle
+    confirm_dock_cid: str = ""    # External busy session awaiting dock confirmation
+    manual_order: list[str] | None = None  # User-arranged explicit session order
     anchor_cid: str = ""          # User-starred Top-Left quick-access anchor session (`S` / `ags star`)
     notify_mode: str = "bell"     # "bell" | "desktop" | "off"
     anim_tick: int = 0
@@ -147,22 +151,16 @@ def compute_stage_pty_geometry(
 ) -> tuple[int, int, int, int, int, int]:
     """Return (stage_x, stage_w, pty_x, pty_y, pty_w, pty_h) for exact PTY-to-Canvas cell alignment.
 
-    Uses a sleek single Left Rail (Apple Stage Manager style) on normal screens (88..175 cols) so the
-    active chat gets 100+ columns of readable width instead of cramped 76-col tables, only adding a
-    second right rail on ultra-wide monitors (>= 176 cols).
+    Always uses a single Left Rail (when `term_w >= 88` and not in Full Zoom `^E`) and dedicates
+    100% of the remaining horizontal width to the embedded terminal (zero wasted right-side space).
     """
     body_y = 3
     total_h = max(10, term_h - body_y)
     if zoom_full or term_w < 88:
         stage_x = 1
         stage_w = max(36, term_w - 2)
-    elif term_w >= 176:
-        rail_w = max(22, min(28, int(term_w * 0.16)))
-        stage_x = 1 + rail_w + 2
-        right_x = term_w - rail_w - 1
-        stage_w = max(84, right_x - stage_x - 2)
     else:
-        rail_w = max(22, min(28, int(term_w * 0.20)))
+        rail_w = max(24, min(30, int(term_w * 0.18)))
         stage_x = 1 + rail_w + 2
         stage_w = max(48, term_w - stage_x - 1)
 
@@ -211,9 +209,17 @@ def _status_theme(
     if s.disabled or s.session_state == "disabled":
         b_fg = BORDER_HOVER if selected else BORDER_DISABLED
         return ("⊘", FG_DIM, BG_PILL, b_fg, BG_CANVAS, "DISABLED")
+    if s.needs_decision and s.is_live:
+        b_fg = BORDER_SEL if selected else FG_CORAL
+        return ("⚠", FG_BOLD, BG_PILL_CORAL, b_fg, BG_CARD_BUSY, "NEEDS DECISION")
     if s.sending_prompt or s.is_thinking or s.session_state == "busy":
         b_fg = BORDER_BUSY_SEL if selected else BORDER_BUSY
-        return (spin, FG_BUSY, BG_PILL_BUSY, b_fg, BG_CARD_BUSY, "BUSY")
+        sub_lbl = (
+            f"BUSY · {s.active_subagents} SUB{'S' if s.active_subagents > 1 else ''}"
+            if s.active_subagents > 0
+            else "BUSY"
+        )
+        return (spin, FG_BUSY, BG_PILL_BUSY, b_fg, BG_CARD_BUSY, sub_lbl)
     if s.session_state == "closed" or not s.is_live:
         b_fg = BORDER_HOVER if selected else BORDER_DIM
         return ("○", FG_MUTED, BG_PILL, b_fg, BG_CARD, "CLOSED")
@@ -227,15 +233,20 @@ def _status_theme(
 def _status_visuals(s: SessionRecord, anim_tick: int = 0) -> tuple[str, str, str, str, str]:
     """Return (glyph, fg_color, pill_bg, full_label, short_label)."""
     glyph, fg_c, pill_bg, _b_fg, _c_bg, lbl = _status_theme(s, selected=False, anim_tick=anim_tick)
-    short_l = (
-        "DONE"
-        if lbl == "COMPLETED"
-        else (
-            "ARCH"
-            if lbl.startswith("ARCHIVED")
-            else ("OFF" if lbl == "DISABLED" else ("SHUT" if lbl == "CLOSED" else lbl))
-        )
-    )
+    if lbl == "NEEDS DECISION":
+        short_l = "DECIDE"
+    elif lbl.startswith("BUSY · ") and s.active_subagents > 0:
+        short_l = f"BUSY+{s.active_subagents}"
+    elif lbl == "COMPLETED":
+        short_l = "DONE"
+    elif lbl.startswith("ARCHIVED"):
+        short_l = "ARCH"
+    elif lbl == "DISABLED":
+        short_l = "OFF"
+    elif lbl == "CLOSED":
+        short_l = "SHUT"
+    else:
+        short_l = lbl
     return (glyph, fg_c, pill_bg, lbl, short_l)
 
 
@@ -333,10 +344,19 @@ def _draw_top_border_header(
                 payload=card_idx,
             )
 
-    # Left-aligned ` [▸] ● agy · Bold Prominent White Title ✎ `
+    # Left-aligned ` [1] [▸] ● agy · Bold Prominent White Title ✎ `
     cx = x + 1
     if selected:
         cx += canvas.put_text(cx, y, " ▸", fg=FG_BOLD, bg=bg, bold=True)
+    if card_idx is not None and not show_pin_chip:
+        cx += canvas.put_text(
+            cx,
+            y,
+            f" [{card_idx + 1}]",
+            fg=FG_GOLD if selected else (FG_DIM if dimmed else FG_SUB),
+            bg=bg,
+            bold=selected,
+        )
     cx += canvas.put_text(cx, y, f" {glyph} ", fg=FG_DIM if dimmed else glyph_fg, bg=bg, bold=True)
     cx += canvas.put_text(cx, y, prov_lbl, fg=prov_fg, bg=bg, bold=True)
     cx += canvas.put_text(cx, y, " · ", fg=FG_DIM, bg=bg)
@@ -522,6 +542,19 @@ def _draw_top_bars(
             bold=(vs.notify_mode == "desktop"),
             action="cycle_notify_mode",
         )
+        n_decide = sum(1 for s in all_sessions if s.is_live and not s.disabled and not s.is_archived and s.needs_decision)
+        if n_decide > 0 or vs.only_questions:
+            cx += 1
+            dec_lbl = f" ⚠ {n_decide} waiting (Q) " if n_decide > 0 else " ⚠ Waiting filter (Q) "
+            cx += canvas.draw_pill(
+                cx,
+                0,
+                dec_lbl,
+                fg=FG_BOLD,
+                bg=BG_PILL_CORAL if n_decide > 0 else BG_PILL_BUSY,
+                bold=True,
+                action="toggle_only_questions",
+            )
 
     # Row 0 Right: counts across LIVE sessions (never counting dead closed chats as "idle"!)
     live_pool = [s for s in all_sessions if (s.is_live or s.sending_prompt or s.is_thinking) and not s.disabled]
@@ -604,11 +637,20 @@ def _draw_top_bars(
             if (is_cur_pinned and cur_sel is not None)
             else " ◈ PIN (^P) "
         )
+        is_cur_auto = bool(
+            cur_sel
+            and (
+                cur_sel.auto_approve
+                or (vs.pty_snap is not None and getattr(vs.pty_snap, "auto_approve", False))
+            )
+        )
+        auto_top_lbl = " ⚡ AUTO-SAFE (^S) " if is_cur_auto else " ⚡ AUTO: OFF (^S) "
         pills = [
             (" ← BOARD (^B) ", FG_BOLD, BG_PILL_CORAL, True, "exit_stage"),
             (" + NEW (^T) ", FG_EMERALD, BG_PILL_COMPLETED, True, "new_session"),
-            (" ◀ PREV (⌃↑) ", FG_TEXT, BG_PILL_ACTIVE, True, "stage_prev_session"),
-            (f" {pos_lbl} ▶ (⌃↓) ", FG_TEXT, BG_PILL_ACTIVE, True, "stage_next_session"),
+            (" ◀ PREV (⌥↑) ", FG_TEXT, BG_PILL_ACTIVE, True, "stage_prev_session"),
+            (f" {pos_lbl} ▶ (⌥↓) ", FG_TEXT, BG_PILL_ACTIVE, True, "stage_next_session"),
+            (auto_top_lbl, FG_EMERALD if is_cur_auto else FG_SUB, BG_PILL_COMPLETED if is_cur_auto else BG_PILL, is_cur_auto, "toggle_auto_approve"),
             (pin_top_lbl, FG_GOLD, BG_PILL_BUSY if is_cur_pinned else BG_PILL, True, "toggle_pin_current"),
             (" ⎘ COPY (^Y) ", FG_CYAN, BG_PILL_AGY, True, "copy_terminal_text"),
             (zoom_lbl, FG_IDLE, BG_PILL_IDLE, True, "toggle_stage_zoom"),
@@ -812,6 +854,18 @@ def _draw_bento_card(
             action=host_act,
             payload=idx,
         )
+    if s.auto_approve and not dim and sx + 9 < right_lim_hy:
+        sx += 1
+        sx += canvas.draw_pill(
+            sx,
+            hy,
+            " ⚡ AUTO ",
+            fg=FG_EMERALD,
+            bg=BG_PILL_COMPLETED,
+            bold=True,
+            action="card_toggle_auto",
+            payload=idx,
+        )
     wt_badge_raw = get_worktree_badge(s.workspace)
     wt_avail_inner = (right_lim_hy - sx) - 4
     wt_badge_card = _fit_wt_badge(wt_badge_raw, wt_avail_inner) if (wt_badge_raw and not dim) else ""
@@ -909,14 +963,16 @@ def _draw_bento_card(
             aw = canvas.put_text(ix, ticker_y, f"{spin} ", fg=FG_BUSY, bg=card_bg, bold=True)
             canvas.put_text(ix + aw, ticker_y, pg_line, max_w=max(1, iw - aw), fg=FG_BUSY, bg=card_bg, bold=True)
 
-        elif s.pending_question and not dim:
-            q_lines = wrap_to_width(s.pending_question, max(8, iw - 2), max_lines=min(3, rem_rows))
+        elif (s.needs_decision or s.pending_question) and not dim:
+            q_src = s.decision_prompt if s.needs_decision else s.pending_question
+            q_fg = FG_CORAL if s.needs_decision else FG_GOLD
+            q_lines = wrap_to_width(q_src, max(8, iw - 2), max_lines=min(3, rem_rows))
             for li, qln in enumerate(q_lines):
                 if cur_y >= content_bot:
                     break
-                pref = "? " if li == 0 else "  "
-                qw = canvas.put_text(ix, cur_y, pref, fg=FG_GOLD, bg=card_bg, bold=True)
-                canvas.put_text(ix + qw, cur_y, qln, max_w=max(1, iw - qw), fg=FG_GOLD, bg=card_bg)
+                pref = ("⚠ " if s.needs_decision else "? ") if li == 0 else "  "
+                qw = canvas.put_text(ix, cur_y, pref, fg=q_fg, bg=card_bg, bold=True)
+                canvas.put_text(ix + qw, cur_y, qln, max_w=max(1, iw - qw), fg=q_fg, bg=card_bg, bold=s.needs_decision)
                 cur_y += 1
 
         else:
@@ -1074,9 +1130,13 @@ def _draw_inspector(
     )
     boot_txt = " ✦ Boot: ON (b) " if s.boot_enabled else " ✦ Boot: OFF (b) "
 
+    auto_insp_txt = " ⚡ Auto-Safe: ON (u) " if s.auto_approve else " ⚡ Auto-Safe: OFF (u) "
     actions = [
         (f" {st_glyph} {st_lbl} (m) ", st_fg, st_pill_bg, True, "card_toggle_seen", vs.selected_idx),
         (" ▶ Embedded Terminal (Enter) ", FG_BOLD, BG_PILL_CORAL, True, "card_stage", vs.selected_idx),
+        (auto_insp_txt, FG_EMERALD if s.auto_approve else FG_SUB, BG_PILL_COMPLETED if s.auto_approve else BG_PILL, s.auto_approve, "toggle_auto_approve", vs.selected_idx),
+        (" ↑ (<) ", FG_GOLD, BG_PILL, True, "reorder_session_up", vs.selected_idx),
+        (" ↓ (>) ", FG_GOLD, BG_PILL, True, "reorder_session_down", vs.selected_idx),
         (win_txt, FG_PILL_RESUME if s.is_live else FG_SUB, BG_PILL_RESUME if s.is_live else BG_PILL, s.is_live, win_act_dock, vs.selected_idx),
         (" ├ Fork (F) ", FG_GOLD, BG_PILL_BUSY, True, "card_fork", vs.selected_idx),
         (pin_txt, FG_GOLD if is_pinned else FG_TEXT, BG_PILL_BUSY if is_pinned else BG_PILL, is_pinned, "card_toggle_pin", vs.selected_idx),
@@ -1237,8 +1297,16 @@ def _draw_satellite_card(
     _g, _g_fg, _p_bg, _full_l, short_l = _status_visuals(s, anim_tick)
     prov_lbl, prov_fg, _ = _provider_style(s.provider, dimmed=dim)
 
-    # Top border: ` ● agy · COMPLETED ── repo ` or ` ● claude · IDLE ── repo `
+    # Top border: ` [1] ● agy · COMPLETED ── repo `
     tx = x + 1
+    tx += canvas.put_text(
+        tx,
+        y,
+        f" [{idx + 1}]",
+        fg=FG_GOLD if selected else (FG_DIM if dim else FG_SUB),
+        bg=bg,
+        bold=selected,
+    )
     tx += canvas.put_text(tx, y, f" {glyph} ", fg=FG_DIM if dim else glyph_fg, bg=bg, bold=True)
     tx += canvas.put_text(tx, y, prov_lbl, fg=prov_fg, bg=bg, bold=True)
     tx += canvas.put_text(tx, y, "·", fg=FG_DIM, bg=bg)
@@ -1541,27 +1609,37 @@ def _draw_minimized_stage_tile(
     _g, _gfg, _pbg, _fl, short_l = _status_visuals(s, anim_tick)
     prov_lbl, prov_fg, _ = _provider_style(s.provider, dimmed=s.disabled)
 
-    # Top border: ` ★ TOP · agy ` (top-left starred anchor slot) or ` ▶ OPEN · agy ` (in stage) or ` ● agy·DONE `
+    # Top border: ` [1] ★ TOP·agy ` or ` [2] ▶ OPEN·agy ` or ` [3] ● agy·DONE `
     age_s = format_age(s.last_engaged_ts or s.last_modified_ts).replace(" ago", "")
+    idx_tag = f" [{idx + 1}]"
     tx = x + 1
+    tx += canvas.put_text(
+        tx,
+        y,
+        idx_tag,
+        fg=FG_GOLD if is_active_stage else FG_SUB,
+        bg=bg,
+        bold=is_active_stage,
+    )
     if is_quick_pinned:
-        lbl_q = " ▶ TOP·" if is_active_stage else " ★ TOP·"
+        lbl_q = "▶TOP·" if is_active_stage else "★TOP·"
         tx += canvas.put_text(tx, y, lbl_q, fg=FG_GOLD if is_active_stage else FG_CYAN, bg=bg, bold=True)
         tx += canvas.put_text(tx, y, f"{prov_lbl} ", fg=prov_fg, bg=bg, bold=True)
     elif is_last_engaged:
-        lbl_l = " ▶ LAST·" if is_active_stage else " ↺ LAST·"
+        lbl_l = "▶LAST·" if is_active_stage else "↺LAST·"
         tx += canvas.put_text(tx, y, lbl_l, fg=FG_GOLD if is_active_stage else FG_CYAN, bg=bg, bold=True)
         tx += canvas.put_text(tx, y, f"{prov_lbl} ", fg=prov_fg, bg=bg, bold=True)
     elif is_active_stage:
-        tx += canvas.put_text(tx, y, " ▶ OPEN·", fg=FG_GOLD, bg=bg, bold=True)
+        tx += canvas.put_text(tx, y, "▶OPEN·", fg=FG_GOLD, bg=bg, bold=True)
         tx += canvas.put_text(tx, y, f"{prov_lbl} ", fg=prov_fg, bg=bg, bold=True)
     else:
-        tx += canvas.put_text(tx, y, f" {glyph} ", fg=g_fg, bg=bg, bold=True)
+        tx += canvas.put_text(tx, y, f"{glyph} ", fg=g_fg, bg=bg, bold=True)
         tx += canvas.put_text(tx, y, prov_lbl, fg=prov_fg, bg=bg, bold=True)
         tx += canvas.put_text(tx, y, "·", fg=FG_DIM, bg=bg)
         tx += canvas.put_text(tx, y, f"{short_l} ", fg=g_fg, bg=bg, bold=True)
+    auto_chip = "⚡" if s.auto_approve else ""
     pin_tag = f"◈#{s.pinned_slot + 1} " if s.pinned_slot >= 0 else ""
-    r_short = f" {pin_tag}{age_s} " if (pin_tag or age_s) else f" {s.repo_tag} "
+    r_short = f" {auto_chip}{pin_tag}{age_s} " if (auto_chip or pin_tag or age_s) else f" {s.repo_tag} "
     rw_s = str_width(r_short)
     if x + w - 1 - rw_s > tx:
         canvas.put_text(x + w - 1 - rw_s, y, r_short, max_w=rw_s, fg=FG_GOLD if pin_tag else FG_MUTED, bg=bg)
@@ -1880,15 +1958,12 @@ def _render_stage_manager_body(
     )
     show_rails = (not vs.stage_zoom) and (w >= 88)
 
-    # 1. Draw Minimized Side-Rail Session Stacks when not in Full-Zoom (^E):
+    # 1. Draw Single Minimized Left-Rail Session Stack when not in Full-Zoom (^E):
     #    - Top-Left quick slot (`left_x, top_y + 1`): Anchored to the starred `★ TOP` session (`vs.anchor_cid`) when set
-    #    - Below Top-Left: Sorted dynamically by last active / engaged-with session!
+    #    - Below Top-Left: Indexed `[1]..[N]`, reorderable (`↑/↓` or `< / >`), zero wasted right-hand "FIXED" column!
     if show_rails:
-        two_rails = w >= 176
         rail_w = stage_x - 3
         left_x, left_w = 1, rail_w
-        right_w = rail_w if two_rails else 0
-        right_x = (w - right_w - 1) if two_rails else w
 
         tile_h = 5 if total_h >= 24 else 4
         tile_gap = 1 if total_h >= 37 else 0
@@ -1916,9 +1991,7 @@ def _render_stage_manager_body(
             left_fixed_slots = slots_per_rail
             list_start_y = top_y + 1
 
-        right_fixed_slots = slots_per_rail if two_rails else 0
-        fixed_capacity = max(1, left_fixed_slots + right_fixed_slots)
-
+        fixed_capacity = max(1, left_fixed_slots)
         max_side_scroll = max(0, len(ordered_below) - fixed_capacity)
         vs.side_scroll = max(0, min(vs.side_scroll, max_side_scroll))
         visible_fixed = ordered_below[vs.side_scroll : vs.side_scroll + fixed_capacity]
@@ -1926,16 +1999,37 @@ def _render_stage_manager_body(
         canvas.register_hitbox(left_x, top_y, left_x + left_w - 1, top_y + total_h - 1, "side_rail_zone", None)
         end_vis = min(len(ordered_below), vs.side_scroll + fixed_capacity)
         start_vis = min(end_vis, vs.side_scroll + 1) if ordered_below else 0
-        pager_w = 8 if max_side_scroll > 0 else 0
+        reorder_w = 8 if (len(sessions) >= 2 and left_w >= 22) else 0
+        pager_w = (8 if max_side_scroll > 0 else 0) + reorder_w
         if has_quick_top:
             left_hdr = f"★ TOP · {start_vis}–{end_vis}/{len(ordered_below)}"
         else:
-            left_hdr = f"RECENT · {start_vis}–{end_vis}/{len(ordered_below)}"
+            left_hdr = f"SESSIONS · {start_vis}–{end_vis}/{len(ordered_below)}"
         canvas.put_text(left_x + 1, top_y, left_hdr, max_w=max(6, left_w - 2 - pager_w), fg=FG_MUTED, bold=True)
-        if max_side_scroll > 0 and left_w >= 18:
-            px_btn = left_x + left_w - 7
+        btn_cursor = left_x + left_w - pager_w
+        if reorder_w > 0:
             canvas.draw_pill(
-                px_btn,
+                btn_cursor,
+                top_y,
+                " ↑ ",
+                fg=FG_GOLD if vs.selected_idx > 0 else FG_DIM,
+                bg=BG_PILL,
+                bold=vs.selected_idx > 0,
+                action="reorder_session_up",
+            )
+            canvas.draw_pill(
+                btn_cursor + 4,
+                top_y,
+                " ↓ ",
+                fg=FG_GOLD if vs.selected_idx + 1 < len(sessions) else FG_DIM,
+                bg=BG_PILL,
+                bold=vs.selected_idx + 1 < len(sessions),
+                action="reorder_session_down",
+            )
+            btn_cursor += 8
+        if max_side_scroll > 0 and left_w >= 18:
+            canvas.draw_pill(
+                btn_cursor,
                 top_y,
                 " ▲ ",
                 fg=FG_BOLD if vs.side_scroll > 0 else FG_DIM,
@@ -1944,7 +2038,7 @@ def _render_stage_manager_body(
                 action="side_rail_prev",
             )
             canvas.draw_pill(
-                px_btn + 4,
+                btn_cursor + 4,
                 top_y,
                 " ▼ ",
                 fg=FG_BOLD if vs.side_scroll < max_side_scroll else FG_DIM,
@@ -1973,10 +2067,7 @@ def _render_stage_manager_body(
                 for sx in range(left_x + 1, left_x + left_w - 1):
                     canvas.put_char(sx, sep_y, "─", fg=BORDER_DIM)
 
-        left_fixed_items = visible_fixed[:left_fixed_slots]
-        right_fixed_items = visible_fixed[left_fixed_slots:] if two_rails else []
-
-        for row_slot, (orig_idx, s_item) in enumerate(left_fixed_items):
+        for row_slot, (orig_idx, s_item) in enumerate(visible_fixed[:left_fixed_slots]):
             ty = list_start_y + row_slot * tile_stride
             if ty + tile_h <= top_y + total_h:
                 _draw_minimized_stage_tile(
@@ -1992,32 +2083,15 @@ def _render_stage_manager_body(
                     is_active_stage=(orig_idx == vs.selected_idx),
                 )
 
-        if two_rails:
-            canvas.register_hitbox(right_x, top_y, right_x + right_w - 1, top_y + total_h - 1, "side_rail_zone", None)
-            end_idx = min(len(ordered_below), vs.side_scroll + fixed_capacity)
-            r_start = min(end_idx, vs.side_scroll + len(left_fixed_items) + 1)
-            hdr_r = f"FIXED {r_start}–{end_idx}/{max(1, len(ordered_below))}"
-            canvas.put_text(right_x + 1, top_y, hdr_r, max_w=right_w - 2, fg=FG_MUTED, bold=True)
-            for si, (orig_idx, s_item) in enumerate(right_fixed_items):
-                ty = top_y + 1 + si * tile_stride
-                if ty + tile_h <= top_y + total_h:
-                    _draw_minimized_stage_tile(
-                        canvas,
-                        x=right_x,
-                        y=ty,
-                        w=right_w,
-                        h=tile_h,
-                        s=s_item,
-                        idx=orig_idx,
-                        hovered=(orig_idx == vs.hovered_idx),
-                        anim_tick=vs.anim_tick,
-                        is_active_stage=(orig_idx == vs.selected_idx),
-                    )
-
-    # 2. Draw Embedded Terminal Frame with 3-Color Status Border & Prominent Title
-    st_glyph, st_fg, st_pill_bg, stage_border, _c_bg, st_lbl = _status_theme(
-        active, selected=True, anim_tick=vs.anim_tick
-    )
+    # 2. Draw Embedded Terminal Frame with Status Border (syncing live PTY decision state immediately!)
+    snap_waiting = bool(has_live_pty and getattr(snap, "waiting_decision", False))
+    snap_auto = bool(active.auto_approve or (has_live_pty and getattr(snap, "auto_approve", False)))
+    if snap_waiting and not active.disabled:
+        st_glyph, st_fg, st_pill_bg, stage_border, st_lbl = "⚠", FG_BOLD, BG_PILL_CORAL, FG_CORAL, "NEEDS DECISION"
+    else:
+        st_glyph, st_fg, st_pill_bg, stage_border, _c_bg, st_lbl = _status_theme(
+            active, selected=True, anim_tick=vs.anim_tick
+        )
     thinking = not active.disabled and (active.sending_prompt or active.is_thinking or active.session_state == "busy")
     canvas.register_hitbox(stage_x, top_y, stage_x + stage_w - 1, top_y + total_h - 1, "center_stage_zone", None)
     canvas.draw_box(
@@ -2108,6 +2182,18 @@ def _render_stage_manager_body(
     if has_live_pty and not is_popped_out and bx - tx > 15:
         tx += 1
         tx += canvas.draw_pill(tx, hy, " ▣ DOCKED IN AGS ", fg=FG_CYAN, bg=BG_PILL_AGY, bold=True)
+        if bx - tx > 16:
+            tx += 1
+            auto_b_lbl = " ⚡ AUTO-SAFE " if snap_auto else " ⚡ Auto (^S) "
+            tx += canvas.draw_pill(
+                tx,
+                hy,
+                auto_b_lbl,
+                fg=FG_EMERALD if snap_auto else FG_MUTED,
+                bg=BG_PILL_COMPLETED if snap_auto else BG_PILL,
+                bold=snap_auto,
+                action="toggle_auto_approve",
+            )
     elif (is_popped_out or is_external_win) and bx - tx > 14:
         det_lbl = f" ↗ DETACHED ({det_tty_short}) " if det_tty_short else " ↗ DETACHED WIN "
         tx += 1
@@ -2213,7 +2299,7 @@ def _render_stage_manager_body(
                 max_w=max(10, stage_w - 6),
             )
         else:
-            leg = " ^B Board · ⌃↑/↓ Switch Chat · Drag or ^Y Copy · ⌘V/^V Paste · ^E Zoom · ⌥O Win "
+            leg = " ^B Board · ⌥↑/↓ or ^1-9 Switch · ^S Auto-Safe · Drag/^Y Copy · ⌘V/^V Paste · ^E Zoom · ⌥O Win "
             lw = str_width(leg)
             if stage_w > lw + 4:
                 canvas.put_text(stage_x + (stage_w - lw) // 2, bot_y, leg, max_w=lw, fg=FG_MUTED, bg=BG_CARD_SEL)
@@ -2287,12 +2373,18 @@ def _render_stage_manager_body(
     # Prominent 1-Click Dock / Launch Embedded Terminal Strip!
     if dock_bar_y > feed_top_y:
         if is_external_win:
+            is_queued_dock = active.conversation_id in (vs.pending_auto_dock_cids or set())
+            ext_lbl = (
+                " ⏳ Auto-Dock Queued — will pull into ags automatically as soon as current turn/subagents finish (^D to force now) "
+                if is_queued_dock
+                else " ↓ Running in external Terminal window — press ^D (or click here) to Pull Terminal Into ags, or ⌥O to Focus Window "
+            )
             canvas.draw_pill(
                 ix,
                 dock_bar_y,
-                " ↓ Running in external Terminal window — press ^D (or click here) to Pull Terminal Into ags, or ⌥O to Focus Window ",
-                fg=FG_PILL_RESUME,
-                bg=BG_PILL_RESUME,
+                ext_lbl,
+                fg=FG_GOLD if is_queued_dock else FG_PILL_RESUME,
+                bg=BG_PILL_BUSY if is_queued_dock else BG_PILL_RESUME,
                 bold=True,
                 action="dock_into_ags",
                 max_w=iw,
@@ -2513,11 +2605,11 @@ def _draw_modal_overlay(canvas: Canvas, vs: ViewState, active_session: SessionRe
             bold=f3,
         )
         wt_lbl = (
-            " ☑ Isolated Git Worktree + Branch (Space/^T) "
+            " ☑ Git Worktree (^T) "
             if vs.use_worktree
-            else " ☐ Same Workspace Folder (Space/^T for Git Worktree) "
+            else " ☐ Same Dir (^T Worktree) "
         )
-        canvas.draw_pill(
+        wx += canvas.draw_pill(
             wx,
             my + 10,
             wt_lbl,
@@ -2525,7 +2617,19 @@ def _draw_modal_overlay(canvas: Canvas, vs: ViewState, active_session: SessionRe
             bg=BG_PILL_COMPLETED if vs.use_worktree else (BG_PILL_ACTIVE if f3 else BG_PILL),
             bold=vs.use_worktree or f3,
             action="toggle_worktree",
-            max_w=max(12, mw - (wx - mx) - 3),
+            max_w=max(12, (mw - (wx - mx)) // 2),
+        )
+        wx += 1
+        aa_frk_lbl = " ⚡ Auto-Safe: ON (^S) " if vs.new_auto_approve else " ⚡ Auto-Safe: OFF (^S) "
+        canvas.draw_pill(
+            wx,
+            my + 10,
+            aa_frk_lbl,
+            fg=FG_EMERALD if vs.new_auto_approve else FG_SUB,
+            bg=BG_PILL_COMPLETED if vs.new_auto_approve else BG_PILL,
+            bold=vs.new_auto_approve,
+            action="toggle_modal_auto_approve",
+            max_w=max(10, mw - (wx - mx) - 2),
         )
         canvas.put_text(
             mx + 2,
@@ -2661,11 +2765,11 @@ def _draw_modal_overlay(canvas: Canvas, vs: ViewState, active_session: SessionRe
             bold=f4,
         )
         wt_new_lbl = (
-            " ☑ Isolated Git Worktree + Branch (Space/^T) "
+            " ☑ Git Worktree (^T) "
             if vs.use_worktree
-            else " ☐ Direct Workspace Folder (Space/^T for Git Worktree) "
+            else " ☐ Direct Folder (^T Worktree) "
         )
-        canvas.draw_pill(
+        wx += canvas.draw_pill(
             wx,
             my + 10,
             wt_new_lbl,
@@ -2673,7 +2777,19 @@ def _draw_modal_overlay(canvas: Canvas, vs: ViewState, active_session: SessionRe
             bg=BG_PILL_COMPLETED if vs.use_worktree else (BG_PILL_ACTIVE if f4 else BG_PILL),
             bold=vs.use_worktree or f4,
             action="toggle_worktree",
-            max_w=max(12, mw - (wx - mx) - 3),
+            max_w=max(12, (mw - (wx - mx)) // 2),
+        )
+        wx += 1
+        aa_new_lbl = " ⚡ Auto-Safe: ON (^S) " if vs.new_auto_approve else " ⚡ Auto-Safe: OFF (^S) "
+        canvas.draw_pill(
+            wx,
+            my + 10,
+            aa_new_lbl,
+            fg=FG_EMERALD if vs.new_auto_approve else FG_SUB,
+            bg=BG_PILL_COMPLETED if vs.new_auto_approve else BG_PILL,
+            bold=vs.new_auto_approve,
+            action="toggle_modal_auto_approve",
+            max_w=max(10, mw - (wx - mx) - 2),
         )
         canvas.put_text(
             mx + 2,
@@ -2958,9 +3074,72 @@ def _draw_modal_overlay(canvas: Canvas, vs: ViewState, active_session: SessionRe
             bg=BG_MODAL,
         )
 
+    elif vs.input_mode == "confirm_dock" and active_session is not None:
+        s = active_session
+        mw = min(84, max(46, w - 6))
+        mh = 11
+        mx = (w - mw) // 2
+        my = max(1, (h - mh) // 2)
+        canvas.draw_box(mx, my, mw, mh, border_fg=FG_CORAL, bg=BG_MODAL, bold_border=True)
+        canvas.put_text(
+            mx + 2,
+            my,
+            f" ⚠ ACTIVE WORK IN EXTERNAL TERMINAL · {truncate_to_width(s.title, max(12, mw - 44))} ",
+            max_w=mw - 4,
+            fg=FG_CORAL,
+            bg=BG_MODAL,
+            bold=True,
+        )
+        sub_note = (
+            f"{s.active_subagents} active subagent{'s' if s.active_subagents > 1 else ''} running"
+            if s.active_subagents > 0
+            else (s.thinking_headline or "turn currently in flight")
+        )
+        canvas.put_text(
+            mx + 2,
+            my + 2,
+            f"Status: ✻ BUSY ({sub_note})",
+            max_w=mw - 4,
+            fg=FG_BUSY,
+            bg=BG_MODAL,
+            bold=True,
+        )
+        warn_lines = wrap_to_width(
+            "Pulling an external standalone Terminal window into ags closes its original TTY and restarts the CLI process — which will interrupt active generation or subagents.",
+            mw - 4,
+            max_lines=3,
+        )
+        for wi, wln in enumerate(warn_lines):
+            canvas.put_text(mx + 2, my + 4 + wi, wln, max_w=mw - 4, fg=FG_TEXT, bg=BG_MODAL)
+
+        by = my + mh - 2
+        bx = mx + 2
+        bx += canvas.draw_pill(
+            bx,
+            by,
+            " ⏳ Auto-Dock When Idle (Enter) ",
+            fg="#06090d",
+            bg=FG_EMERALD,
+            bold=True,
+            action="confirm_dock_queue",
+        )
+        bx += 1
+        bx += canvas.draw_pill(
+            bx,
+            by,
+            " ⚡ Force Pull Now (^D / !) ",
+            fg=FG_BOLD,
+            bg=BG_PILL_CORAL,
+            bold=True,
+            action="confirm_dock_force",
+        )
+        bx += 1
+        if bx + 14 < mx + mw - 1:
+            canvas.draw_pill(bx, by, " Cancel (Esc) ", fg=FG_MUTED, bg=BG_PILL, action="modal_cancel")
+
     elif vs.input_mode == "help":
-        mw = min(80, w - 4)
-        mh = min(21, h - 2)
+        mw = min(84, w - 4)
+        mh = min(23, h - 2)
         mx = (w - mw) // 2
         my = max(1, (h - mh) // 2)
         canvas.draw_box(mx, my, mw, mh, border_fg=BORDER_SEL, bg=BG_MODAL, bold_border=True)
@@ -2968,21 +3147,20 @@ def _draw_modal_overlay(canvas: Canvas, vs: ViewState, active_session: SessionRe
         rows = [
             ("Enter / [▶ Term]", "Open live interactive terminal directly inside ags"),
             ("Ctrl+B (in Terminal)", "Return to Session Board (Esc stays 100% inside terminal!)"),
-            ("Ctrl+O (in Terminal) · ⌥O", "Ctrl+O expands tool logs inside agy · ⌥O (or 'o' on Board) opens window"),
+            ("⌥↑ / ⌥↓ · ^1-9 / 1-9", "Switch prev/next session (⌥↑/↓) or jump directly by [index] (^1-9 / Esc+1-9 / 1-9 on Board)"),
+            ("< / > · ⌥⇧↑/↓ · [↑][↓]", "Rearrange listed session order up/down (swaps pin slots or custom queue order)"),
+            ("^S (Term) / u (Board)", "Toggle ⚡ AUTO-SAFE (--dangerously-skip-permissions + destructive-cmd safeguards!)"),
+            ("⚠ NEEDS DECISION / Q", "Highlights sessions paused on approval/question; press Q on Board to filter"),
+            ("Ctrl+O (in Terminal) · ⌥O", "Ctrl+O expands reasoning/tools in agy & pi · ⌥O (or 'o' on Board) opens window"),
             ("- / + (or #) · , / .", "Board cards (4/6/9/12) · , / . (or ö / ä) lock font size (German Mac friendly!)"),
-            ("Ctrl+↑/↓ or ⌥↑/↓ (in Term)", "Switch between sessions right from inside highlighted terminal"),
             ("Mouse Drag or ^Y · ⌘V / ^V", "Drag to copy text (auto-copies!) or ^Y copy screen · ⌘V/^V paste"),
-            ("Ctrl+E (inside Terminal)", "Toggle Full-Width Terminal Zoom ↔ Stage Manager side rails"),
-            ("o / Option+O (⌥O)", "Focus open window, or pop embedded terminal out to detached window"),
-            ("Ctrl+D (on external window)", "Pull an external Terminal.app window straight into ags"),
-            ("F (Board) / Ctrl+F (Term)", "Fork chat (←/→ or 1-4 or ^N switches agy/claude/codex/pi · ^T Git Worktree!)"),
+            ("Ctrl+E (inside Terminal)", "Toggle Full-Width Terminal Zoom ↔ Single Left Rail"),
+            ("Ctrl+D (on external window)", "Pull external Terminal window into ags (guards active turns & subagents!)"),
+            ("F (Board) / Ctrl+F (Term)", "Fork chat (←/→ or 1-4 switches agy/claude/codex/pi · ^T Worktree · ^S Auto-Safe)"),
             ("S (Board) · ! (Alerts)", "Star/unstar Top-Left ★ TOP quick slot (S) · Cycle Bell/Desktop/Mute alerts (!)"),
-            ("Status Color Rule", "Yellow/Orange = WIP Busy · Green = Completed (<24h) · Blue = Idle (>24h or clicked away)"),
-            ("d / Click [⊘] · z (Archive)", "Kill session & move to Archive · z opens Archive (>72h inactive live there; Pins never archive!)"),
-            ("f / Click [◈ Pin]", "Pin chats (#1, #2… never archived!); unpinning makes >72h chats archive-eligible again"),
-            ("Click Title / n / ^N", "Rename any chat inline right then & there"),
+            ("d / Click [⊘] · z (Archive)", "Kill session & move to Archive · z opens Archive (>72h inactive; Pins never archive!)"),
+            ("f / ^P · Click Title / n", "Pin chats (#1, #2…) · Click title / n / ^N to rename inline"),
             ("+ File (^A) or Drag-Drop", "Inject file/PDF/image paths straight into your live terminal"),
-            ("Ctrl+L", "Force crisp full-screen redraw at any time (Board or Terminal)"),
             ("w / g / c / q", "Toggle closed <72h chats (w), agy/claude/codex/pi (g), New chat (c), Quit (q)"),
         ]
         ry = my + 2
@@ -3047,6 +3225,7 @@ def render_frame(
         "prompt",
         "answer",
         "attach",
+        "confirm_dock",
         "help",
     ):
         sel_sess = (

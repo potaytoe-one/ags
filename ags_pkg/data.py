@@ -134,6 +134,12 @@ class SessionRecord:
     # Archive state: True when manually killed/archived OR inactive >72h (never True while pinned!)
     is_archived: bool = False
     archive_reason: str = ""  # "" | "manual" | "72h"
+    # Subagent, decision-pause & safeguarded auto-approve telemetry
+    active_subagents: int = 0
+    subagent_headline: str = ""
+    needs_decision: bool = False
+    decision_prompt: str = ""
+    auto_approve: bool = False
 
     @property
     def short_id(self) -> str:
@@ -170,6 +176,8 @@ class AgsState:
     last_splash_shown: str = ""
     anchor_cid: str = ""
     notify_mode: str = "bell"  # "bell" | "desktop" | "off"
+    auto_approve: set[str] = field(default_factory=set)
+    manual_order: list[str] = field(default_factory=list)
     _deleted_names: set[str] = field(default_factory=set, repr=False)
     _disk_updated_at: float = field(default=0.0, repr=False)
 
@@ -203,6 +211,11 @@ class AgsState:
                             self.engaged_ts[rcid] = max(float(eng_t), float(self.engaged_ts.get(rcid, 0.0)))
                         if self.anchor_cid == temp_k:
                             self.anchor_cid = rcid
+                        if temp_k in self.auto_approve:
+                            self.auto_approve.discard(temp_k)
+                            self.auto_approve.add(rcid)
+                        if temp_k in self.manual_order:
+                            self.manual_order = [rcid if x == temp_k else x for x in self.manual_order]
                 except (OSError, ValueError):
                     pass
 
@@ -256,6 +269,12 @@ class AgsState:
             disk_nm = str(raw.get("notify_mode") or "").strip()
             if disk_nm in ("bell", "desktop", "off"):
                 self.notify_mode = disk_nm
+            disk_aa = raw.get("auto_approve")
+            if isinstance(disk_aa, list):
+                self.auto_approve = {str(x) for x in disk_aa if x}
+            disk_mo = raw.get("manual_order")
+            if isinstance(disk_mo, list):
+                self.manual_order = list(dict.fromkeys(str(x) for x in disk_mo if x))
             self._disk_updated_at = disk_updated
         disk_ws = raw.get("workspaces")
         if isinstance(disk_ws, dict):
@@ -321,6 +340,12 @@ class AgsState:
                 notify_mode=str(raw.get("notify_mode") or "bell")
                 if str(raw.get("notify_mode") or "bell") in ("bell", "desktop", "off")
                 else "bell",
+                auto_approve={str(x) for x in raw.get("auto_approve", []) if x}
+                if isinstance(raw.get("auto_approve"), list)
+                else set(),
+                manual_order=list(dict.fromkeys(str(x) for x in raw.get("manual_order", []) if x))
+                if isinstance(raw.get("manual_order"), list)
+                else [],
                 _disk_updated_at=float(raw.get("updated_at") or 0.0),
             )
         except (OSError, ValueError, TypeError):
@@ -351,6 +376,8 @@ class AgsState:
             "last_splash_shown": self.last_splash_shown,
             "anchor_cid": self.anchor_cid,
             "notify_mode": self.notify_mode,
+            "auto_approve": sorted(self.auto_approve),
+            "manual_order": list(dict.fromkeys(x for x in self.manual_order if x)),
             "updated_at": now_save,
         }
         self._disk_updated_at = now_save
@@ -1741,6 +1768,147 @@ def _parse_claude_jsonl_fast(jsonl_path: Path) -> dict[str, Any]:
     return res
 
 
+_SUBAGENT_UUID_RE = re.compile(
+    rb'\\?"conversationId\\?"\s*:\s*\\?"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\\?"'
+)
+_SUBAGENT_SENDER_RE = re.compile(
+    rb'sender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})'
+)
+
+
+def _check_agy_active_subagents(
+    parent_cid: str,
+    parent_tp: Path,
+    cache: dict[str, Any],
+    now_ts: float,
+) -> tuple[int, str, float, bool]:
+    """Return `(active_subagent_count, latest_subagent_headline, max_subagent_mtime, cache_dirty)`.
+
+    Scans `parent_tp` (mtime+size cached) for spawned subagent conversation IDs and inspects each
+    child's brain transcript & presence lock so parent cards stay `BUSY` while subagents work.
+    """
+    dirty = False
+    try:
+        pst = parent_tp.stat()
+    except OSError:
+        return 0, "", 0.0, False
+    if pst.st_size <= 0:
+        return 0, "", 0.0, False
+
+    sub_idx_cache: dict[str, Any] = cache.setdefault("subagent_links", {})
+    cached_link = sub_idx_cache.get(parent_cid)
+    if (
+        isinstance(cached_link, dict)
+        and cached_link.get("mtime_ns") == pst.st_mtime_ns
+        and cached_link.get("size") == pst.st_size
+    ):
+        child_ids: list[str] = list(cached_link.get("children") or [])
+        reported_ids: set[str] = set(cached_link.get("reported") or [])
+    else:
+        child_ids = []
+        reported_ids = set()
+        try:
+            raw_b = parent_tp.read_bytes()
+            if b"invoke_subagent" in raw_b or b"conversationId" in raw_b:
+                seen_c: set[str] = set()
+                for m_sub in _SUBAGENT_UUID_RE.finditer(raw_b):
+                    scid = m_sub.group(1).decode("ascii", errors="ignore")
+                    if scid and scid != parent_cid and scid not in seen_c:
+                        seen_c.add(scid)
+                        child_ids.append(scid)
+                # Track subagents whose completion message arrived near the tail after their last write
+                tail_b = raw_b[-65536:] if len(raw_b) > 65536 else raw_b
+                for m_snd in _SUBAGENT_SENDER_RE.finditer(tail_b):
+                    reported_ids.add(m_snd.group(1).decode("ascii", errors="ignore"))
+        except OSError:
+            child_ids = []
+        sub_idx_cache[parent_cid] = {
+            "mtime_ns": pst.st_mtime_ns,
+            "size": pst.st_size,
+            "children": child_ids[-16:],
+            "reported": sorted(reported_ids),
+        }
+        dirty = True
+
+    if not child_ids:
+        return 0, "", 0.0, dirty
+
+    t_cache: dict[str, Any] = cache.setdefault("transcripts", {})
+    pres_dir = AGY_DIR / "presence"
+    active_cnt = 0
+    best_hl = ""
+    best_mt = 0.0
+    for scid in child_ids[-12:]:
+        ctp = BRAIN_DIR / scid / ".system_generated" / "logs" / "transcript.jsonl"
+        try:
+            cst = ctp.stat()
+        except OSError:
+            continue
+        c_mt = cst.st_mtime
+        has_lock = (pres_dir / f"{scid}.lock").exists()
+        age_sec = now_ts - c_mt
+        if age_sec > (240.0 if has_lock else 90.0):
+            continue
+        # If parent transcript already received a message from `scid` AFTER `ctp` stopped changing, it's done
+        if scid in reported_ids and pst.st_mtime >= c_mt - 0.2 and not has_lock:
+            continue
+        c_cached = t_cache.get(scid)
+        if (
+            isinstance(c_cached, dict)
+            and c_cached.get("mtime_ns") == cst.st_mtime_ns
+            and c_cached.get("size") == cst.st_size
+            and isinstance(c_cached.get("data"), dict)
+        ):
+            c_info = c_cached["data"]
+        else:
+            c_info = parse_transcript_fast(ctp)
+            t_cache[scid] = {
+                "mtime_ns": cst.st_mtime_ns,
+                "size": cst.st_size,
+                "data": c_info,
+            }
+            dirty = True
+        if bool(c_info.get("turn_in_flight")) or (has_lock and age_sec < 45.0):
+            active_cnt += 1
+            if c_mt >= best_mt:
+                best_mt = c_mt
+                best_hl = str(c_info.get("thinking_headline") or "Subagent working…")
+    return active_cnt, best_hl, best_mt, dirty
+
+
+def _check_claude_active_subagents(
+    parent_jpath: Path,
+    cid: str,
+    now_ts: float,
+) -> tuple[int, str, float]:
+    """Inspect `~/.claude/projects/<proj>/<cid>/subagents/agent-*.jsonl` for active Task subagents."""
+    sub_dir = parent_jpath.parent / cid / "subagents"
+    if not sub_dir.is_dir():
+        return 0, "", 0.0
+    active_cnt = 0
+    best_hl = ""
+    best_mt = 0.0
+    try:
+        for entry in os.scandir(sub_dir):
+            if not entry.name.endswith(".jsonl"):
+                continue
+            try:
+                est = entry.stat()
+            except OSError:
+                continue
+            if (now_ts - est.st_mtime) > 55.0 or est.st_size <= 80:
+                continue
+            s_info = _parse_claude_jsonl_fast(Path(entry.path))
+            if bool(s_info.get("turn_in_flight")) or (now_ts - est.st_mtime) < 12.0:
+                active_cnt += 1
+                if est.st_mtime >= best_mt:
+                    best_mt = est.st_mtime
+                    best_hl = str(s_info.get("thinking_headline") or "Subagent working…")
+    except OSError:
+        return 0, "", 0.0
+    return active_cnt, best_hl, best_mt
+
+
 def _load_claude_sessions(
     limit: int,
     st: AgsState,
@@ -1855,10 +2023,20 @@ def _load_claude_sessions(
         is_boot = (cid in st.boot_enabled) and not is_disabled
 
         now_ts = time.time()
-        is_thinking = bool(is_live and c_info.get("turn_in_flight") and (now_ts - fst.st_mtime) < 35.0)
+        sub_cnt_c, sub_hl_c, sub_mt_c = _check_claude_active_subagents(jpath, cid, now_ts)
+        if sub_mt_c > lmt_ts:
+            lmt_ts = sub_mt_c
+        is_thinking = bool(
+            (is_live and c_info.get("turn_in_flight") and (now_ts - fst.st_mtime) < 35.0)
+            or (is_live and sub_cnt_c > 0)
+        )
         lu_ts = float(c_info.get("last_user_ts") or 0.0)
         engaged_ts = max(float(st.engaged_ts.get(cid, 0.0)), lu_ts if lu_ts > 0 else lmt_ts)
         turn_el = max(0.0, (now_ts if is_thinking else lmt_ts) - lu_ts) if lu_ts > 0 else dur
+        c_headline = str(c_info.get("thinking_headline") or "")
+        if sub_cnt_c > 0:
+            sub_tag = f"[{sub_cnt_c} subagent{'s' if sub_cnt_c > 1 else ''}]"
+            c_headline = f"{sub_tag} {sub_hl_c or c_headline or 'Working…'}".strip()
 
         records.append(
             SessionRecord(
@@ -1889,13 +2067,15 @@ def _load_claude_sessions(
                 question_options=list(c_info.get("question_options") or []),
                 question_kind=str(c_info.get("question_kind") or ""),
                 is_thinking=is_thinking,
-                thinking_headline=str(c_info.get("thinking_headline") or ""),
+                thinking_headline=c_headline,
                 thinking_snippet=str(c_info.get("thinking_snippet") or ""),
                 active_turn_elapsed=turn_el,
                 provider="claude",
                 transcript_path=str(jpath),
                 last_engaged_ts=engaged_ts,
                 pinned_slot=st.pinned_slots.get(cid, -1),
+                active_subagents=sub_cnt_c,
+                subagent_headline=sub_hl_c,
             )
         )
 
@@ -3223,11 +3403,16 @@ def load_sessions(
             p_opts = []
 
         now_ts = time.time()
+        sub_cnt_a, sub_hl_a, sub_mt_a, sub_dirty = _check_agy_active_subagents(cid, tp, cache, now_ts)
+        if sub_dirty:
+            cache_dirty = True
+        if sub_mt_a > lmt_ts:
+            lmt_ts = sub_mt_a
         in_flight = bool(t_info.get("turn_in_flight"))
         agy_running = ("RUNNING" in (agy_status or "")) and (is_live or (now_ts - lmt_ts) < 600.0)
         recent_activity = (now_ts - lmt_ts) < 35.0
         is_thinking = bool(
-            agy_running or (is_live and in_flight and recent_activity)
+            agy_running or (is_live and in_flight and recent_activity) or (sub_cnt_a > 0 and (is_live or (now_ts - sub_mt_a) < 120.0))
         )
         last_u_ts = float(t_info.get("last_user_ts") or 0.0)
         h_last_ts = float(h_info.get("last_ts") or 0.0)
@@ -3235,6 +3420,10 @@ def load_sessions(
         if engaged_ts <= 0:
             engaged_ts = lmt_ts
         turn_elapsed = max(0.0, (now_ts if is_thinking else lmt_ts) - last_u_ts) if last_u_ts > 0 else duration_sec
+        a_headline = str(t_info.get("thinking_headline") or "")
+        if sub_cnt_a > 0:
+            sub_tag_a = f"[{sub_cnt_a} subagent{'s' if sub_cnt_a > 1 else ''}]"
+            a_headline = f"{sub_tag_a} {sub_hl_a or a_headline or 'Working…'}".strip()
 
         sessions.append(
             SessionRecord(
@@ -3265,13 +3454,15 @@ def load_sessions(
                 question_options=p_opts,
                 question_kind=p_kind,
                 is_thinking=is_thinking,
-                thinking_headline=str(t_info.get("thinking_headline") or ""),
+                thinking_headline=a_headline,
                 thinking_snippet=str(t_info.get("thinking_snippet") or ""),
                 active_turn_elapsed=turn_elapsed,
                 provider="agy",
                 transcript_path=str(tp),
                 last_engaged_ts=engaged_ts,
                 pinned_slot=st.pinned_slots.get(cid, -1),
+                active_subagents=sub_cnt_a,
+                subagent_headline=sub_hl_a,
             )
         )
         if len(sessions) >= limit:
@@ -3501,6 +3692,23 @@ def load_sessions(
 
     for s in sessions:
         s.pinned_slot = st.pinned_slots.get(s.conversation_id, -1)
+        lm_s = live.get(s.short_id) or live.get(s.conversation_id[:8])
+        s.auto_approve = (
+            (s.conversation_id in st.auto_approve)
+            or (s.short_id in st.auto_approve)
+            or bool(lm_s and getattr(lm_s, "auto_approve", False))
+        )
+        pty_wait = bool(s.is_live and lm_s and getattr(lm_s, "waiting_decision", False))
+        q_wait = bool(s.is_live and s.pending_question and s.question_kind in ("tool", "approval"))
+        s.needs_decision = bool((pty_wait or q_wait) and not s.disabled)
+        if s.needs_decision:
+            det_txt = str(getattr(lm_s, "decision_text", "") or "").strip() if (pty_wait and lm_s) else ""
+            s.decision_prompt = det_txt or s.pending_question or "Waiting for your decision"
+            if s.active_subagents == 0 and not s.sending_prompt:
+                s.is_thinking = False
+        else:
+            s.decision_prompt = ""
+
         if (s.sending_prompt or s.is_thinking) and s.conversation_id in st.seen_ts:
             seen_prev = float(st.seen_ts.get(s.conversation_id, 0.0))
             latest_act = max(float(s.last_modified_ts or 0.0), float(s.last_engaged_ts or 0.0))
@@ -3511,7 +3719,7 @@ def load_sessions(
         s.is_archived, s.archive_reason = compute_archive_status(s, st, now_ts=now_init)
         s.session_state = compute_session_state(s, st, now_ts=now_init)
 
-    sessions = arrange_sessions_with_pins(sessions, st.pinned_slots)
+    sessions = arrange_sessions_with_pins(sessions, st.pinned_slots, st.manual_order)
 
     if state_dirty:
         st.save()
@@ -3608,17 +3816,37 @@ def session_sort_activity_ts(s: SessionRecord) -> float:
     return max(eng, mod)
 
 
+def _apply_manual_order_to_unpinned(
+    unpinned: list[SessionRecord], manual_order: list[str] | None
+) -> list[SessionRecord]:
+    """Honor explicit user session reordering while letting brand-new sessions appear at the top."""
+    if not manual_order or len(unpinned) < 2:
+        return unpinned
+    rank_map = {cid: idx for idx, cid in enumerate(manual_order)}
+    known = [s for s in unpinned if s.conversation_id in rank_map]
+    if len(known) < 2:
+        return unpinned
+    fresh = [s for s in unpinned if s.conversation_id not in rank_map]
+    known.sort(key=lambda s: rank_map[s.conversation_id])
+    return fresh + known
+
+
 def arrange_stage_queue_sessions(
     sessions: list[SessionRecord],
     anchor_cid: str = "",
     known_live_cids: set[str] | None = None,
+    manual_order: list[str] | None = None,
 ) -> list[SessionRecord]:
-    """Order Highlight View's Left Queue strictly by last active / engaged-with session (below `★ TOP` if starred)."""
+    """Order Highlight View's Left Queue by pinned/manual order + last active/engaged (below `★ TOP` if starred)."""
     if not sessions:
         return []
     known_set = known_live_cids or set()
-    sorted_queue = sorted(
-        sessions,
+    pinned_in_stage = sorted(
+        [s for s in sessions if s.pinned_slot >= 0],
+        key=lambda s: (s.pinned_slot, s.conversation_id),
+    )
+    unpinned_in_stage = sorted(
+        [s for s in sessions if s.pinned_slot < 0],
         key=lambda s: (
             1 if (s.is_live or s.sending_prompt or s.is_thinking or s.conversation_id in known_set) else 0,
             session_sort_activity_ts(s),
@@ -3627,6 +3855,8 @@ def arrange_stage_queue_sessions(
         ),
         reverse=True,
     )
+    unpinned_in_stage = _apply_manual_order_to_unpinned(unpinned_in_stage, manual_order)
+    sorted_queue = pinned_in_stage + unpinned_in_stage
     if anchor_cid and len(sorted_queue) >= 2:
         anc_short = short_session_key(anchor_cid)
         anc_idx = next(
@@ -3646,8 +3876,9 @@ def arrange_stage_queue_sessions(
 def arrange_sessions_with_pins(
     sessions: list[SessionRecord],
     pinned_slots: dict[str, int],
+    manual_order: list[str] | None = None,
 ) -> list[SessionRecord]:
-    """Place pinned sessions sequentially in fixed slots Pin #1..#M on the Overview Board; sort unpinned by last active/engaged."""
+    """Place pinned sessions sequentially in fixed slots Pin #1..#M on the Overview Board; sort unpinned by manual_order / last active."""
     if not sessions:
         return []
     dynamic_sorted = sorted(
@@ -3663,7 +3894,7 @@ def arrange_sessions_with_pins(
     if not pinned_slots:
         for s in dynamic_sorted:
             s.pinned_slot = -1
-        return dynamic_sorted
+        return _apply_manual_order_to_unpinned(dynamic_sorted, manual_order)
 
     pinned_list = [s for s in dynamic_sorted if s.conversation_id in pinned_slots]
     unpinned_list = [s for s in dynamic_sorted if s.conversation_id not in pinned_slots]
@@ -3674,6 +3905,7 @@ def arrange_sessions_with_pins(
     for s in unpinned_list:
         s.pinned_slot = -1
 
+    unpinned_list = _apply_manual_order_to_unpinned(unpinned_list, manual_order)
     return pinned_list + unpinned_list
 
 

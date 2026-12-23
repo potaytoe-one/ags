@@ -83,6 +83,9 @@ class LiveMuxSession:
     sock_path: str = ""
     full_id: str = ""
     session_name: str = ""
+    waiting_decision: bool = False
+    decision_text: str = ""
+    auto_approve: bool = False
 
 
 @dataclass
@@ -956,6 +959,9 @@ def list_live_sessions(force: bool = False) -> dict[str, LiveMuxSession]:
                             sock_path=real_sock,
                             full_id=cid,
                             session_name=str(meta.get("title") or "").strip(),
+                            waiting_decision=bool(meta.get("waiting_decision", False)),
+                            decision_text=str(meta.get("decision_text") or "").strip(),
+                            auto_approve=bool(meta.get("auto_approve", False)),
                         )
                         raw_tab_entries.append((file_stem, meta, entry_live))
                     else:
@@ -2805,6 +2811,7 @@ def ensure_embedded_session(
     initial_prompt: str = "",
     extra_dirs: list[str] | None = None,
     key_override: str = "",
+    auto_approve: bool = False,
 ) -> tuple[bool, str, str]:
     """Ensure a session is running in `pty_daemon` for embedded terminal use inside `ags`.
 
@@ -2860,6 +2867,7 @@ def ensure_embedded_session(
             cols=cols,
             rows=rows,
             key_override=short_key if not conversation_id else "",
+            auto_approve=auto_approve,
         )
         list_live_sessions(force=True)
         return ok, sock_or_err, "pulled-external" if ok else "error"
@@ -2874,9 +2882,76 @@ def ensure_embedded_session(
         cols=cols,
         rows=rows,
         key_override=short_key if not conversation_id else "",
+        auto_approve=auto_approve,
     )
     list_live_sessions(force=True)
     return ok, sock_or_err, "spawned" if ok else "error"
+
+
+def relaunch_embedded_session_auto_mode(
+    conversation_id: str,
+    title: str,
+    workspace: str | None,
+    provider: str,
+    auto_approve: bool,
+    cols: int = 84,
+    rows: int = 30,
+) -> tuple[bool, str]:
+    """Hot-swap an idle embedded PTY session cleanly between standard permissions and `--dangerously-skip-permissions` + `AGS_AUTO_SAFE=1`."""
+    from .pty_daemon import EmbeddedPtyClient, spawn_pty_daemon
+
+    ws = _safe_workspace(workspace)
+    short_key = short_session_key(conversation_id)
+    sock_p = TABS_DIR / f"{short_key}.sock"
+    meta_p = TABS_DIR / f"{short_key}.json"
+    old_pid = 0
+    old_child = 0
+    if meta_p.is_file():
+        try:
+            md = json.loads(meta_p.read_text(encoding="utf-8"))
+            old_pid = int(md.get("pid") or 0)
+            old_child = int(md.get("child_pid") or 0)
+        except (OSError, ValueError):
+            pass
+
+    if sock_p.exists():
+        cli = EmbeddedPtyClient()
+        if cli.ensure_connected(str(sock_p)):
+            cli._rpc({"action": "shutdown"})
+            cli.close()
+
+    for pv in (old_pid, old_child):
+        if pv > 1 and _pid_alive(pv):
+            try:
+                os.kill(pv, signal.SIGTERM)
+            except OSError:
+                pass
+
+    deadline = time.monotonic() + 1.1
+    while time.monotonic() < deadline:
+        still_up = (old_pid > 1 and _pid_alive(old_pid)) or (old_child > 1 and _pid_alive(old_child))
+        if not still_up and (provider != "agy" or not is_conversation_flocked(conversation_id)):
+            break
+        time.sleep(0.04)
+
+    for stale_p in (sock_p, meta_p):
+        try:
+            if stale_p.exists() or stale_p.is_symlink():
+                stale_p.unlink()
+        except OSError:
+            pass
+
+    ok, sock_or_err, _ = spawn_pty_daemon(
+        conversation_id=conversation_id,
+        title=title,
+        workspace=ws,
+        provider=provider,
+        cols=cols,
+        rows=rows,
+        auto_approve=auto_approve,
+    )
+    list_live_sessions(force=True)
+    return ok, sock_or_err
 
 
 def fork_session_into_pty(
@@ -2893,6 +2968,7 @@ def fork_session_into_pty(
     parent_is_busy: bool = False,
     parent_workspace: str = "",
     target_provider: str = "",
+    auto_approve: bool = False,
 ) -> tuple[bool, str, str]:
     """Fork an `agy`, `claude`, or `codex` conversation into a new embedded PTY (same or cross-provider!)."""
     from .pty_daemon import resolve_live_pty_conversation_id, spawn_pty_daemon
@@ -2926,6 +3002,7 @@ def fork_session_into_pty(
             rows=rows,
             key_override=fork_key,
             parent_cid=parent_cid,
+            auto_approve=auto_approve,
         )
     elif provider == "claude":
         # If forking into a brand-new Git worktree directory, seed `<parent_cid>.jsonl` into Claude's
@@ -2953,6 +3030,7 @@ def fork_session_into_pty(
             fork_session=True,
             key_override=fork_key,
             parent_cid=parent_cid,
+            auto_approve=auto_approve,
         )
     elif provider == "codex":
         same_dir = (
@@ -2979,6 +3057,7 @@ def fork_session_into_pty(
             fork_session=can_native_codex_fork,
             key_override=fork_key,
             parent_cid=parent_cid,
+            auto_approve=auto_approve,
         )
     elif provider == "pi":
         # `pi --fork <id|path>` natively clones the parent session tree into a new session in `ws`
@@ -3000,6 +3079,7 @@ def fork_session_into_pty(
             fork_session=can_native_pi_fork,
             key_override=fork_key,
             parent_cid=parent_cid,
+            auto_approve=auto_approve,
         )
     else:
         # `agy` natively allows opening `agy --conversation <parent_cid>` in a second terminal while the

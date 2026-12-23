@@ -66,11 +66,12 @@ from .mux import (
     pick_files_via_finder,
     preferred_backend,
     prune_clean_ags_worktree,
+    relaunch_embedded_session_auto_mode,
     run_quick_shell,
     search_attachable_files,
     send_completion_notification,
 )
-from .pty_daemon import EmbeddedPtyClient, TABS_DIR, spawn_pty_daemon
+from .pty_daemon import EmbeddedPtyClient, TABS_DIR, set_daemon_auto_approve, spawn_pty_daemon
 from .views import ViewState, compute_stage_pty_geometry, render_frame
 
 _SGR_MOUSE_RE = re.compile(r"^\x1b\[<(\d+);(\d+);(\d+)([Mm])")
@@ -245,16 +246,53 @@ def _parse_event_buffer(buf: str, allow_trailing_esc: bool) -> tuple[list[InputE
                 i += m_g.end() if m_g else 9
                 continue
 
-            # Ctrl+Up/Down & Option+Up/Down session switcher shortcuts (works inside embedded terminal too!)
-            if rem.startswith(("\x1b[1;5A", "\x1b[1;3A", "\x1b[5A", "\x1b\x1b[A", "\x1b\x1bOA")):
-                seq_len = 4 if rem.startswith(("\x1b[5A", "\x1b\x1b[A", "\x1b\x1bOA")) else 6
+            # Option+Shift+Up/Down & Ctrl+Shift+Up/Down: rearrange listed session order!
+            if rem.startswith(("\x1b[1;4A", "\x1b[1;6A", "\x1b[1;10A")):
+                m_ro_u = _CSI_SEQ_RE.match(rem)
+                events.append(InputEvent(kind="key", key="REORDER_UP"))
+                i += m_ro_u.end() if m_ro_u else 6
+                continue
+            if rem.startswith(("\x1b[1;4B", "\x1b[1;6B", "\x1b[1;10B")):
+                m_ro_d = _CSI_SEQ_RE.match(rem)
+                events.append(InputEvent(kind="key", key="REORDER_DOWN"))
+                i += m_ro_d.end() if m_ro_d else 6
+                continue
+
+            # Shift+Left/Right: rearrange session order on Board
+            if rem.startswith("\x1b[1;2D"):
+                events.append(InputEvent(kind="key", key="REORDER_UP"))
+                i += 6
+                continue
+            if rem.startswith("\x1b[1;2C"):
+                events.append(InputEvent(kind="key", key="REORDER_DOWN"))
+                i += 6
+                continue
+
+            # Option+Up/Down, Ctrl+PageUp/PageDown & Ctrl+Up/Down session switcher shortcuts (macOS Mission-Control safe!)
+            if rem.startswith(("\x1b[1;3A", "\x1b[1;9A", "\x1b[1;5A", "\x1b[5A", "\x1b[5;5~", "\x1b\x1b[A", "\x1b\x1bOA")):
+                m_pv = _CSI_SEQ_RE.match(rem[1:]) if rem.startswith("\x1b\x1b") else _CSI_SEQ_RE.match(rem)
+                seq_len = (1 + m_pv.end()) if (rem.startswith("\x1b\x1b") and m_pv) else (m_pv.end() if m_pv else (4 if rem.startswith("\x1b[5A") else 6))
                 events.append(InputEvent(kind="key", key="PREV_SESSION"))
                 i += seq_len
                 continue
-            if rem.startswith(("\x1b[1;5B", "\x1b[1;3B", "\x1b[5B", "\x1b\x1b[B", "\x1b\x1bOB")):
-                seq_len = 4 if rem.startswith(("\x1b[5B", "\x1b\x1b[B", "\x1b\x1bOB")) else 6
+            if rem.startswith(("\x1b[1;3B", "\x1b[1;9B", "\x1b[1;5B", "\x1b[5B", "\x1b[6;5~", "\x1b\x1b[B", "\x1b\x1bOB")):
+                m_nx = _CSI_SEQ_RE.match(rem[1:]) if rem.startswith("\x1b\x1b") else _CSI_SEQ_RE.match(rem)
+                seq_len = (1 + m_nx.end()) if (rem.startswith("\x1b\x1b") and m_nx) else (m_nx.end() if m_nx else (4 if rem.startswith("\x1b[5B") else 6))
                 events.append(InputEvent(kind="key", key="NEXT_SESSION"))
                 i += seq_len
+                continue
+
+            # Direct session index jump `Ctrl+1..9` / `Alt+1..9` via CSI-u, modifyOtherKeys, or Esc+1..9
+            m_jmp = re.match(r"^\x1b\[(?:(4[9]|5[0-7]);(?:3|5|9)u|27;(?:3|5|9);(4[9]|5[0-7])~)", rem)
+            if m_jmp:
+                code_n = int(m_jmp.group(1) or m_jmp.group(2))
+                digit_idx = code_n - 48  # 1..9
+                events.append(InputEvent(kind="key", key=f"JUMP_{digit_idx}"))
+                i += m_jmp.end()
+                continue
+            if len(rem) >= 2 and "1" <= rem[1] <= "9":
+                events.append(InputEvent(kind="key", key=f"JUMP_{rem[1]}"))
+                i += 2
                 continue
 
             # Option+O / Alt+O via Meta escape or Kitty/CSI-u protocol
@@ -378,6 +416,8 @@ def _parse_event_buffer(buf: str, allow_trailing_esc: bool) -> tuple[list[InputE
             events.append(InputEvent(kind="key", key="CTRL_P"))
         elif ch == "\x12":
             events.append(InputEvent(kind="key", key="CTRL_R"))
+        elif ch == "\x13":
+            events.append(InputEvent(kind="key", key="CTRL_S"))
         elif ch == "\x14":
             events.append(InputEvent(kind="key", key="CTRL_T"))
         elif ch == "\x15":
@@ -600,7 +640,7 @@ def _filter_sessions(
         is_pinned_card = (s.pinned_slot >= 0) or (s.conversation_id in pinned_set)
         if s.is_archived and not is_pinned_card:
             continue
-        if vs.provider_filter in ("agy", "claude", "codex") and s.provider != vs.provider_filter:
+        if vs.provider_filter in ("agy", "claude", "codex", "pi") and s.provider != vs.provider_filter:
             continue
         if vs.hide_disabled and s.disabled and not is_pinned_card:
             continue
@@ -612,20 +652,20 @@ def _filter_sessions(
             and (not (s.is_live or s.sending_prompt or s.is_thinking) or s.disabled)
         ):
             continue
-        if vs.only_questions and (not s.pending_question or s.disabled):
+        if vs.only_questions and (not (s.needs_decision or s.pending_question) or s.disabled):
             continue
         if q:
             hay = (
                 f"{s.provider} {s.title} {s.repo_tag} {s.model_tag} {s.summary} "
-                f"{s.last_user} {s.last_assistant} {s.pending_question} {s.conversation_id}"
+                f"{s.last_user} {s.last_assistant} {s.pending_question} {s.decision_prompt} {s.conversation_id}"
             ).lower()
             if q not in hay:
                 continue
         out.append(s)
-    arranged = arrange_sessions_with_pins(out, pinned_slots or {})
+    arranged = arrange_sessions_with_pins(out, pinned_slots or {}, vs.manual_order)
     if vs.view_mode == "stage":
         # Stabilize membership against 1-tick background `lsof` blips while sorting the Left Queue
-        # dynamically by last active / engaged-with session (below `★ TOP` if starred)!
+        # dynamically by pinned/manual order + last active / engaged-with session (below `★ TOP` if starred)!
         cur_ids = {s.conversation_id for s in arranged}
         if vs.stage_fixed_cids:
             vs.stage_fixed_cids = list(dict.fromkeys([*vs.stage_fixed_cids, *cur_ids]))
@@ -635,6 +675,7 @@ def _filter_sessions(
             arranged,
             anchor_cid=vs.anchor_cid,
             known_live_cids=set(vs.stage_fixed_cids),
+            manual_order=vs.manual_order,
         )
     return arranged
 
@@ -707,6 +748,8 @@ def run_tui(initial_view: str = "grid") -> int:
         top_left_cid=seed_mru[0] if seed_mru else "",
         anchor_cid=state.anchor_cid,
         notify_mode=state.notify_mode,
+        manual_order=list(state.manual_order),
+        pending_auto_dock_cids=set(),
         stage_drafts={},
         local_shell_events={},
         attachments={},
@@ -1248,6 +1291,172 @@ def run_tui(initial_view: str = "grid") -> int:
             set_toast(f"★ Starred '{target.title}' to Top-Left ★ TOP quick slot in Highlight View!", "ok", 3.4)
         dirty = True
 
+    def do_reorder_session(delta: int, visible: list[SessionRecord]) -> None:
+        """Rearrange the selected session up (`delta=-1`) or down (`delta=+1`) in the listed order."""
+        nonlocal dirty
+        if len(visible) < 2 or not (0 <= vs.selected_idx < len(visible)):
+            return
+        cur_i = vs.selected_idx
+        nxt_i = cur_i + delta
+        if not (0 <= nxt_i < len(visible)):
+            set_toast("Already at the top of the session list" if delta < 0 else "Already at the bottom of the session list", "warn", 2.0)
+            return
+        a_s = visible[cur_i]
+        b_s = visible[nxt_i]
+        a_pin = a_s.conversation_id in state.pinned_slots
+        b_pin = b_s.conversation_id in state.pinned_slots
+
+        if a_pin and b_pin:
+            # Swap pin slots directly (#k <-> #k+-1)
+            ordered_pins = [k for k, _ in sorted(state.pinned_slots.items(), key=lambda kv: int(kv[1]))]
+            if a_s.conversation_id in ordered_pins and b_s.conversation_id in ordered_pins:
+                ia = ordered_pins.index(a_s.conversation_id)
+                ib = ordered_pins.index(b_s.conversation_id)
+                ordered_pins[ia], ordered_pins[ib] = ordered_pins[ib], ordered_pins[ia]
+                state.pinned_slots = {k: idx for idx, k in enumerate(ordered_pins)}
+        elif a_pin != b_pin:
+            set_toast("Pinned chats stay above unpinned chats — press ^P / 'f' to pin/unpin first", "warn", 2.8)
+            return
+        else:
+            unpinned_cids = [s.conversation_id for s in visible if s.conversation_id not in state.pinned_slots]
+            if a_s.conversation_id in unpinned_cids and b_s.conversation_id in unpinned_cids:
+                ia = unpinned_cids.index(a_s.conversation_id)
+                ib = unpinned_cids.index(b_s.conversation_id)
+                unpinned_cids[ia], unpinned_cids[ib] = unpinned_cids[ib], unpinned_cids[ia]
+                # Preserve any off-screen manual_order tail entries too
+                seen_u = set(unpinned_cids)
+                tail_u = [x for x in state.manual_order if x not in seen_u]
+                state.manual_order = unpinned_cids + tail_u
+                vs.manual_order = list(state.manual_order)
+
+        state.save()
+        refresh_all(reload_transcripts=False, keep_cid=a_s.conversation_id)
+        new_vis = _filter_sessions(all_sessions, vs, state.pinned_slots)
+        for ni, ns in enumerate(new_vis):
+            if ns.conversation_id == a_s.conversation_id:
+                vs.selected_idx = ni
+                break
+        vs.follow_selection = True
+        dir_lbl = "up" if delta < 0 else "down"
+        set_toast(f"⇅ Moved '{a_s.title}' {dir_lbl} to [{vs.selected_idx + 1}]", "ok", 2.2)
+        dirty = True
+
+    def do_jump_to_index(one_based_idx: int, visible: list[SessionRecord]) -> None:
+        """Jump directly to running session `[1]`..`[9]` from Board or inside Stage Terminal."""
+        nonlocal dirty
+        target_i = one_based_idx - 1
+        if not visible or not (0 <= target_i < len(visible)):
+            set_toast(f"No session at index [{one_based_idx}] ({len(visible)} visible)", "warn", 2.2)
+            return
+        if vs.view_mode == "stage":
+            if target_i != vs.selected_idx:
+                enter_stage_for(target_i, visible, record_engagement=False)
+                set_toast(f"▶ [{one_based_idx}] {visible[target_i].title}", "ok", 1.8)
+        else:
+            vs.selected_idx = target_i
+            vs.follow_selection = True
+            enter_stage_for(target_i, visible, record_engagement=False)
+        dirty = True
+
+    def do_toggle_auto_approve(target: SessionRecord | None) -> None:
+        """Toggle safeguarded Auto-Approve (`--dangerously-skip-permissions` + `AGS_AUTO_SAFE=1`) live on an ongoing session!"""
+        nonlocal active_pty_sock, dirty, full_redraw
+        if target is None:
+            return
+        cid = target.conversation_id
+        currently_on = bool(
+            target.auto_approve
+            or (cid in state.auto_approve)
+            or (
+                vs.view_mode == "stage"
+                and vs.pty_snap is not None
+                and getattr(vs.pty_snap, "auto_approve", False)
+            )
+        )
+        enable_now = not currently_on
+        if enable_now:
+            state.auto_approve.add(cid)
+        else:
+            state.auto_approve.discard(cid)
+            state.auto_approve.discard(target.short_id)
+        target.auto_approve = enable_now
+        state.save()
+
+        sock_cand = TABS_DIR / f"{target.short_id}.sock"
+        has_daemon = sock_cand.exists() and _is_pty_daemon_alive(str(sock_cand))
+        is_mid_turn = bool(
+            target.sending_prompt
+            or target.is_thinking
+            or (vs.view_mode == "stage" and vs.pty_snap is not None and getattr(vs.pty_snap, "busy", False))
+            or (vs.view_mode == "stage" and pty_unsubmitted_chars > 0)
+        )
+        is_paused_on_prompt = bool(
+            target.needs_decision
+            or (vs.view_mode == "stage" and vs.pty_snap is not None and getattr(vs.pty_snap, "waiting_decision", False))
+        )
+
+        # 1. If paused right on an approval prompt OR mid-turn, toggle live inside the daemon via RPC first
+        #    so active turns & waiting tool calls are NEVER killed!
+        if has_daemon and (is_mid_turn or is_paused_on_prompt or cid.startswith(("new", "frk"))):
+            rpc_ok = set_daemon_auto_approve(str(sock_cand), enable_now)
+            if vs.pty_snap is not None:
+                vs.pty_snap.auto_approve = enable_now
+            refresh_all(reload_transcripts=False, keep_cid=cid)
+            if enable_now:
+                msg_sfx = "approving safe prompts live" if rpc_ok else "press ^S again once idle to hot-relaunch with --dangerously-skip-permissions"
+                set_toast(f"⚡ AUTO-SAFE ON for '{target.title}' ({msg_sfx}; destructive cmds blocked!)", "ok", 4.2)
+            else:
+                set_toast(f"○ AUTO-SAFE OFF for '{target.title}'", "warn", 3.0)
+            dirty = True
+            return
+
+        # 2. Idle ongoing embedded session with real UUID: seamless <150ms hot-relaunch with/without
+        #    `--dangerously-skip-permissions` (agy/claude) or `--full-auto` (codex) + `AGS_AUTO_SAFE=1` shims!
+        if has_daemon and len(cid) >= 16 and not cid.startswith(("new", "frk")):
+            pw, ph = _current_pty_dims()
+            was_active_stage = bool(vs.view_mode == "stage" and active_pty_sock)
+            if was_active_stage:
+                pty_client.close()
+                active_pty_sock = ""
+            ok_rel, new_sock = relaunch_embedded_session_auto_mode(
+                conversation_id=cid,
+                title=target.title,
+                workspace=target.workspace,
+                provider=target.provider,
+                auto_approve=enable_now,
+                cols=pw,
+                rows=ph,
+            )
+            if ok_rel and was_active_stage and os.path.exists(new_sock):
+                active_pty_sock = new_sock
+                if pty_client.ensure_connected(new_sock):
+                    vs.pty_snap = pty_client.poll_frame(
+                        pw, ph, 0, expected_cid=cid, expected_provider=target.provider
+                    )
+                    vs.pty_mode = "pty"
+            refresh_all(reload_transcripts=False, keep_cid=cid)
+            full_redraw = True
+            if ok_rel:
+                if enable_now:
+                    set_toast(
+                        f"⚡ AUTO-SAFE ON for '{target.title}' (hot-relaunched with --dangerously-skip-permissions + AGS_AUTO_SAFE guard!)",
+                        "ok",
+                        4.5,
+                    )
+                else:
+                    set_toast(f"○ AUTO-SAFE OFF for '{target.title}' (restored standard permission prompts)", "warn", 3.4)
+            else:
+                set_toast(f"✗ Auto-Safe hot-relaunch error: {new_sock}", "err", 4.5)
+            dirty = True
+            return
+
+        refresh_all(reload_transcripts=False, keep_cid=cid)
+        if enable_now:
+            set_toast(f"⚡ Armed AUTO-SAFE for '{target.title}' (activates with safeguards when opened in ags)", "ok", 3.5)
+        else:
+            set_toast(f"○ Disarmed AUTO-SAFE for '{target.title}'", "warn", 2.8)
+        dirty = True
+
     def do_cycle_notify_mode() -> None:
         """Cycle background completion/question alert mode: bell -> desktop -> off."""
         nonlocal dirty
@@ -1312,9 +1521,12 @@ def run_tui(initial_view: str = "grid") -> int:
         return pw, ph
 
     def connect_or_spawn_embedded_pty(
-        target: SessionRecord, force_pull: bool = False, record_engagement: bool = False
+        target: SessionRecord,
+        force_pull: bool = False,
+        record_engagement: bool = False,
+        bypass_busy_warning: bool = False,
     ) -> None:
-        """Connect `pty_client` to `target`'s live PTY daemon (auto-pulling idle external windows cleanly)."""
+        """Connect `pty_client` to `target`'s live PTY daemon (guarding active external terminals!)."""
         nonlocal active_pty_sock, dirty, last_dock_mono
         cid = target.conversation_id
         is_real_uuid = len(cid) >= 16 and not cid.startswith(("new", "frk"))
@@ -1344,11 +1556,24 @@ def run_tui(initial_view: str = "grid") -> int:
         should_pull = bool(force_pull and not is_own_host)
         if is_own_host and force_pull:
             set_toast("Cannot pull the host terminal running ags itself — press ⌥O to switch tabs", "warn", 3.5)
+
+        # Active-Work & Subagent Guard: warn before killing/restarting an unmanaged external Terminal window!
+        is_unmanaged_ext = bool(target.is_live and target.mux_backend != "pty" and not direct_sock.exists())
+        is_ext_busy = bool(target.sending_prompt or target.is_thinking or target.active_subagents > 0)
+        if should_pull and is_unmanaged_ext and is_ext_busy and not bypass_busy_warning:
+            vs.confirm_dock_cid = cid
+            vs.input_mode = "confirm_dock"
+            dirty = True
+            return
+
         if should_pull:
+            if vs.pending_auto_dock_cids:
+                vs.pending_auto_dock_cids.discard(cid)
             # Drop `ags`'s own socket cleanly before `detach_kick` so we reconnect fresh without a 1-frame EOF drop!
             pty_client.close()
             last_dock_mono = time.monotonic()
 
+        use_aa = bool(target.auto_approve or (cid in state.auto_approve))
         ok, sock_or_err, tag = ensure_embedded_session(
             conversation_id=cid if is_real_uuid else None,
             title=target.title,
@@ -1358,6 +1583,7 @@ def run_tui(initial_view: str = "grid") -> int:
             rows=ph,
             pull_external=should_pull,
             key_override="" if is_real_uuid else cid[:12],
+            auto_approve=use_aa,
         )
         if ok and sock_or_err and os.path.exists(sock_or_err):
             active_pty_sock = sock_or_err
@@ -1755,6 +1981,7 @@ def run_tui(initial_view: str = "grid") -> int:
         init_prompt: str,
         in_detached_win: bool = False,
         use_worktree: bool = False,
+        auto_approve: bool = False,
     ) -> None:
         nonlocal active_pty_sock, full_redraw, pty_unsubmitted_chars, last_pty_esc_ts
         ws = os.path.expanduser(workspace_raw.strip() or DEFAULT_WORKSPACE)
@@ -1783,10 +2010,14 @@ def run_tui(initial_view: str = "grid") -> int:
             initial_prompt=prompt_clean,
             cols=pw,
             rows=ph,
+            auto_approve=auto_approve,
         )
         if not ok:
             set_toast(f"✗ Failed to spawn {prov} PTY: {sock_or_err}", "err", 6.0)
             return
+
+        if auto_approve:
+            state.auto_approve.add(short_key)
 
         state.set_custom_name(short_key, label)
         state.workspaces[short_key] = ws
@@ -1861,6 +2092,7 @@ def run_tui(initial_view: str = "grid") -> int:
         vs.input_buf2 = ""
         vs.fork_name_selected = True
         vs.use_worktree = False
+        vs.new_auto_approve = bool(target.auto_approve or (target.conversation_id in state.auto_approve))
         vs.fork_provider = target.provider
         dirty = True
 
@@ -1871,6 +2103,7 @@ def run_tui(initial_view: str = "grid") -> int:
         open_detached: bool = True,
         use_worktree: bool = False,
         target_provider: str = "",
+        auto_approve: bool = False,
     ) -> None:
         nonlocal active_pty_sock, full_redraw, pty_unsubmitted_chars, last_pty_esc_ts
         from .pty_daemon import resolve_live_pty_conversation_id
@@ -1929,10 +2162,14 @@ def run_tui(initial_view: str = "grid") -> int:
             parent_is_busy=bool(parent.is_thinking or parent.sending_prompt),
             parent_workspace=parent.workspace,
             target_provider=eff_target_prov,
+            auto_approve=auto_approve,
         )
         if not ok:
             set_toast(f"✗ Fork failed: {sock_or_err}", "err", 5.5)
             return
+
+        if auto_approve:
+            state.auto_approve.add(fork_key)
 
         state.set_custom_name(fork_key, clean_lbl)
         state.workspaces[fork_key] = fork_ws
@@ -2312,6 +2549,22 @@ def run_tui(initial_view: str = "grid") -> int:
         elif action == "toggle_worktree":
             vs.use_worktree = not vs.use_worktree
             dirty = True
+        elif action == "toggle_modal_auto_approve":
+            vs.new_auto_approve = not vs.new_auto_approve
+            dirty = True
+        elif action == "toggle_auto_approve":
+            do_toggle_auto_approve(cur)
+        elif action == "card_toggle_auto" and isinstance(payload, int) and 0 <= payload < len(visible):
+            vs.selected_idx = payload
+            do_toggle_auto_approve(visible[payload])
+        elif action == "reorder_session_up":
+            if isinstance(payload, int) and 0 <= payload < len(visible):
+                vs.selected_idx = payload
+            do_reorder_session(-1, visible)
+        elif action == "reorder_session_down":
+            if isinstance(payload, int) and 0 <= payload < len(visible):
+                vs.selected_idx = payload
+            do_reorder_session(+1, visible)
         elif action == "cycle_notify_mode":
             do_cycle_notify_mode()
         elif action == "start_attach" and cur is not None:
@@ -2355,6 +2608,7 @@ def run_tui(initial_view: str = "grid") -> int:
             vs.input_buf2 = cur.workspace if cur else DEFAULT_WORKSPACE
             vs.input_buf3 = ""
             vs.use_worktree = False
+            vs.new_auto_approve = False
             dirty = True
         elif action in ("toggle_archive", "toggle_hide_disabled"):
             vs.show_archive = not vs.show_archive
@@ -2547,11 +2801,55 @@ def run_tui(initial_view: str = "grid") -> int:
                     if do_heavy_reload:
                         last_heavy_reload_mono = now_mono
                     old_sig = [
-                        (s.conversation_id, s.is_live, s.sending_prompt, s.is_thinking, s.session_state, s.pending_question)
+                        (
+                            s.conversation_id,
+                            s.is_live,
+                            s.sending_prompt,
+                            s.is_thinking,
+                            s.session_state,
+                            s.pending_question,
+                            s.needs_decision,
+                            s.active_subagents,
+                            s.auto_approve,
+                        )
                         for s in all_sessions
                     ]
                     was_dirty = dirty
                     refresh_all(reload_transcripts=do_heavy_reload)
+                    # Auto-dock any external terminal windows queued via `confirm_dock` once their turn + subagents finish!
+                    if vs.pending_auto_dock_cids:
+                        for s_qd in list(all_sessions):
+                            if s_qd.conversation_id not in vs.pending_auto_dock_cids:
+                                continue
+                            if not (s_qd.sending_prompt or s_qd.is_thinking or s_qd.active_subagents > 0):
+                                vs.pending_auto_dock_cids.discard(s_qd.conversation_id)
+                                is_own_q = bool(
+                                    (my_own_tty and s_qd.mux_tty and s_qd.mux_tty == my_own_tty)
+                                    or (my_own_cid and s_qd.conversation_id == my_own_cid)
+                                )
+                                if not is_own_q and s_qd.is_live and s_qd.mux_backend != "pty":
+                                    pw_q, ph_q = _current_pty_dims()
+                                    ok_qd, sock_qd, _ = ensure_embedded_session(
+                                        conversation_id=s_qd.conversation_id,
+                                        title=s_qd.title,
+                                        workspace=s_qd.workspace,
+                                        provider=s_qd.provider,
+                                        cols=pw_q,
+                                        rows=ph_q,
+                                        pull_external=True,
+                                        auto_approve=bool(s_qd.auto_approve or (s_qd.conversation_id in state.auto_approve)),
+                                    )
+                                    refresh_all(reload_transcripts=False)
+                                    if ok_qd:
+                                        if (
+                                            vs.view_mode == "stage"
+                                            and visible
+                                            and 0 <= vs.selected_idx < len(visible)
+                                            and visible[vs.selected_idx].conversation_id == s_qd.conversation_id
+                                        ):
+                                            active_pty_sock = sock_qd
+                                        set_toast(f"▣ Auto-docked '{s_qd.title}' into ags now that its work finished!", "ok", 4.5)
+                                        was_dirty = True
                     # Detect background busy->completed or newly surfaced questions for instant user alerts!
                     cur_vis_chk = _filter_sessions(all_sessions, vs, state.pinned_slots)
                     focused_stage_cid = (
@@ -2577,7 +2875,7 @@ def run_tui(initial_view: str = "grid") -> int:
                                 stage_visit_engaged = False
                             elif scid != focused_stage_cid and alerted_sess is None:
                                 alerted_sess = (s_al, "completed")
-                        if s_al.pending_question:
+                        if s_al.needs_decision or s_al.pending_question:
                             now_q_cids.add(scid)
                             if scid not in prev_question_cids and scid != focused_stage_cid:
                                 alerted_sess = (s_al, "question")
@@ -2585,21 +2883,32 @@ def run_tui(initial_view: str = "grid") -> int:
                     prev_question_cids = now_q_cids
                     if alerted_sess is not None:
                         al_s, al_kind = alerted_sess
+                        q_desc_al = al_s.decision_prompt or al_s.pending_question
                         sub_al = (
-                            f"Asking: {al_s.pending_question[:72]}"
+                            f"Waiting on you: {q_desc_al[:72]}"
                             if al_kind == "question"
                             else "Finished task & waiting for you"
                         )
                         send_completion_notification(al_s.title, sub_al, mode=state.notify_mode)
                         if state.notify_mode != "off" and not vs.toast_msg and not vs.input_mode:
                             set_toast(
-                                f"✦ '{al_s.title}' ({al_s.provider}) {('asked a question!' if al_kind == 'question' else 'finished its turn!')}",
-                                "ok",
+                                f"✦ '{al_s.title}' ({al_s.provider}) {('paused for your decision!' if al_kind == 'question' else 'finished its turn!')}",
+                                "warn" if al_kind == "question" else "ok",
                                 4.5,
                             )
                             was_dirty = True
                     new_sig = [
-                        (s.conversation_id, s.is_live, s.sending_prompt, s.is_thinking, s.session_state, s.pending_question)
+                        (
+                            s.conversation_id,
+                            s.is_live,
+                            s.sending_prompt,
+                            s.is_thinking,
+                            s.session_state,
+                            s.pending_question,
+                            s.needs_decision,
+                            s.active_subagents,
+                            s.auto_approve,
+                        )
                         for s in all_sessions
                     ]
                     if new_sig != old_sig or vs.view_mode == "constellation":
@@ -2756,7 +3065,51 @@ def run_tui(initial_view: str = "grid") -> int:
                         else None
                     )
 
-                    # 1. Modal Overlays (help, prompt, answer, search, rename, new)
+                    # 1. Modal Overlays (help, confirm_dock, prompt, answer, search, rename, new)
+                    if vs.input_mode == "confirm_dock":
+                        dock_target = next(
+                            (s for s in all_sessions if s.conversation_id == vs.confirm_dock_cid),
+                            cur_target,
+                        )
+                        if ev.kind == "mouse" and ev.pressed and (ev.btn & 3) == 0 and last_canvas is not None:
+                            hb = last_canvas.hit_test(ev.x, ev.y)
+                            if hb is not None:
+                                if hb.action == "modal_cancel":
+                                    vs.input_mode = ""
+                                    vs.confirm_dock_cid = ""
+                                    dirty = True
+                                elif hb.action == "confirm_dock_queue" and dock_target is not None:
+                                    if vs.pending_auto_dock_cids is None:
+                                        vs.pending_auto_dock_cids = set()
+                                    vs.pending_auto_dock_cids.add(dock_target.conversation_id)
+                                    vs.input_mode = ""
+                                    vs.confirm_dock_cid = ""
+                                    set_toast(f"⏳ Queued '{dock_target.title}' to auto-dock as soon as its turn/subagents finish!", "ok", 4.0)
+                                    dirty = True
+                                elif hb.action == "confirm_dock_force" and dock_target is not None:
+                                    vs.input_mode = ""
+                                    vs.confirm_dock_cid = ""
+                                    connect_or_spawn_embedded_pty(dock_target, force_pull=True, bypass_busy_warning=True)
+                            continue
+                        if ev.kind == "key":
+                            if ev.key == "ESC":
+                                vs.input_mode = ""
+                                vs.confirm_dock_cid = ""
+                                dirty = True
+                            elif ev.key == "ENTER" and dock_target is not None:
+                                if vs.pending_auto_dock_cids is None:
+                                    vs.pending_auto_dock_cids = set()
+                                vs.pending_auto_dock_cids.add(dock_target.conversation_id)
+                                vs.input_mode = ""
+                                vs.confirm_dock_cid = ""
+                                set_toast(f"⏳ Queued '{dock_target.title}' to auto-dock as soon as its turn/subagents finish!", "ok", 4.0)
+                                dirty = True
+                            elif ev.key in ("CTRL_D", "!", "f", "F") and dock_target is not None:
+                                vs.input_mode = ""
+                                vs.confirm_dock_cid = ""
+                                connect_or_spawn_embedded_pty(dock_target, force_pull=True, bypass_busy_warning=True)
+                        continue
+
                     if vs.input_mode == "help":
                         if ev.kind == "key" or (ev.kind == "mouse" and ev.pressed and (ev.btn & 32) == 0):
                             vs.input_mode = ""
@@ -3102,16 +3455,19 @@ def run_tui(initial_view: str = "grid") -> int:
                                     vs.use_worktree = not vs.use_worktree
                                     vs.input_mode = "fork_worktree"
                                     dirty = True
+                                elif hb.action == "toggle_modal_auto_approve":
+                                    vs.new_auto_approve = not vs.new_auto_approve
+                                    dirty = True
                                 elif hb.action == "fork_submit_here" and cur_target is not None:
-                                    f_lbl, f_prm, f_wt, f_pv = vs.input_buf, vs.input_buf2, vs.use_worktree, vs.fork_provider
+                                    f_lbl, f_prm, f_wt, f_pv, f_aa = vs.input_buf, vs.input_buf2, vs.use_worktree, vs.fork_provider, vs.new_auto_approve
                                     vs.input_mode = ""
                                     vs.fork_name_selected = False
-                                    do_fork_session(cur_target, f_lbl, f_prm, open_detached=False, use_worktree=f_wt, target_provider=f_pv)
+                                    do_fork_session(cur_target, f_lbl, f_prm, open_detached=False, use_worktree=f_wt, target_provider=f_pv, auto_approve=f_aa)
                                 elif hb.action == "fork_submit_window" and cur_target is not None:
-                                    f_lbl, f_prm, f_wt, f_pv = vs.input_buf, vs.input_buf2, vs.use_worktree, vs.fork_provider
+                                    f_lbl, f_prm, f_wt, f_pv, f_aa = vs.input_buf, vs.input_buf2, vs.use_worktree, vs.fork_provider, vs.new_auto_approve
                                     vs.input_mode = ""
                                     vs.fork_name_selected = False
-                                    do_fork_session(cur_target, f_lbl, f_prm, open_detached=True, use_worktree=f_wt, target_provider=f_pv)
+                                    do_fork_session(cur_target, f_lbl, f_prm, open_detached=True, use_worktree=f_wt, target_provider=f_pv, auto_approve=f_aa)
                             continue
 
                         if ev.kind == "paste":
@@ -3148,6 +3504,9 @@ def run_tui(initial_view: str = "grid") -> int:
                             elif ev.key == "CTRL_T":
                                 vs.use_worktree = not vs.use_worktree
                                 dirty = True
+                            elif ev.key == "CTRL_S":
+                                vs.new_auto_approve = not vs.new_auto_approve
+                                dirty = True
                             elif vs.input_mode == "fork_provider" and ev.key in ("RIGHT", "LEFT", " ", "1", "2", "3", "4", "a", "A", "c", "C", "x", "X", "p", "P"):
                                 if ev.key in ("RIGHT", " "):
                                     vs.fork_provider = fp_order[(fp_order.index(cur_fp) + 1) % len(fp_order)]
@@ -3169,15 +3528,15 @@ def run_tui(initial_view: str = "grid") -> int:
                                 vs.fork_name_selected = False
                                 dirty = True
                             elif ev.key == "ENTER" and cur_target is not None:
-                                f_lbl, f_prm, f_wt, f_pv = vs.input_buf, vs.input_buf2, vs.use_worktree, vs.fork_provider
+                                f_lbl, f_prm, f_wt, f_pv, f_aa = vs.input_buf, vs.input_buf2, vs.use_worktree, vs.fork_provider, vs.new_auto_approve
                                 vs.input_mode = ""
                                 vs.fork_name_selected = False
-                                do_fork_session(cur_target, f_lbl, f_prm, open_detached=False, use_worktree=f_wt, target_provider=f_pv)
+                                do_fork_session(cur_target, f_lbl, f_prm, open_detached=False, use_worktree=f_wt, target_provider=f_pv, auto_approve=f_aa)
                             elif ev.key in ("CTRL_E", "OPT_O", "CTRL_O", "CTRL_B") and cur_target is not None:
-                                f_lbl, f_prm, f_wt, f_pv = vs.input_buf, vs.input_buf2, vs.use_worktree, vs.fork_provider
+                                f_lbl, f_prm, f_wt, f_pv, f_aa = vs.input_buf, vs.input_buf2, vs.use_worktree, vs.fork_provider, vs.new_auto_approve
                                 vs.input_mode = ""
                                 vs.fork_name_selected = False
-                                do_fork_session(cur_target, f_lbl, f_prm, open_detached=True, use_worktree=f_wt, target_provider=f_pv)
+                                do_fork_session(cur_target, f_lbl, f_prm, open_detached=True, use_worktree=f_wt, target_provider=f_pv, auto_approve=f_aa)
                             elif ev.key == "CTRL_U":
                                 if vs.input_mode == "fork_name":
                                     vs.input_buf = ""
@@ -3224,17 +3583,20 @@ def run_tui(initial_view: str = "grid") -> int:
                                     vs.use_worktree = not vs.use_worktree
                                     vs.input_mode = "new_worktree"
                                     dirty = True
+                                elif hb.action == "toggle_modal_auto_approve":
+                                    vs.new_auto_approve = not vs.new_auto_approve
+                                    dirty = True
                                 elif hb.action == "focus_new_field" and hb.payload in fields_order:
                                     vs.input_mode = hb.payload
                                     dirty = True
                                 elif hb.action == "new_submit_tab":
-                                    lbl, ws_d, prm, n_wt = vs.input_buf, vs.input_buf2, vs.input_buf3, vs.use_worktree
+                                    lbl, ws_d, prm, n_wt, n_aa = vs.input_buf, vs.input_buf2, vs.input_buf3, vs.use_worktree, vs.new_auto_approve
                                     vs.input_mode = ""
-                                    do_create_new(lbl, ws_d, prm, in_detached_win=False, use_worktree=n_wt)
+                                    do_create_new(lbl, ws_d, prm, in_detached_win=False, use_worktree=n_wt, auto_approve=n_aa)
                                 elif hb.action == "new_submit_bg":
-                                    lbl, ws_d, prm, n_wt = vs.input_buf, vs.input_buf2, vs.input_buf3, vs.use_worktree
+                                    lbl, ws_d, prm, n_wt, n_aa = vs.input_buf, vs.input_buf2, vs.input_buf3, vs.use_worktree, vs.new_auto_approve
                                     vs.input_mode = ""
-                                    do_create_new(lbl, ws_d, prm, in_detached_win=True, use_worktree=n_wt)
+                                    do_create_new(lbl, ws_d, prm, in_detached_win=True, use_worktree=n_wt, auto_approve=n_aa)
                                 elif hb.action == "set_new_provider" and hb.payload in np_order:
                                     vs.new_provider = hb.payload
                                     vs.input_mode = "new_provider"
@@ -3263,6 +3625,9 @@ def run_tui(initial_view: str = "grid") -> int:
                                 dirty = True
                             elif ev.key == "CTRL_T":
                                 vs.use_worktree = not vs.use_worktree
+                                dirty = True
+                            elif ev.key == "CTRL_S":
+                                vs.new_auto_approve = not vs.new_auto_approve
                                 dirty = True
                             elif vs.input_mode == "new_provider" and ev.key in ("RIGHT", "LEFT", " ", "1", "2", "3", "4", "a", "A", "c", "C", "x", "X", "p", "P"):
                                 if ev.key in ("RIGHT", " "):
@@ -3295,13 +3660,13 @@ def run_tui(initial_view: str = "grid") -> int:
                                 vs.input_mode = fields_order[(cur_fi - 1) % len(fields_order)]
                                 dirty = True
                             elif ev.key == "ENTER":
-                                lbl, ws_d, prm, n_wt = vs.input_buf, vs.input_buf2, vs.input_buf3, vs.use_worktree
+                                lbl, ws_d, prm, n_wt, n_aa = vs.input_buf, vs.input_buf2, vs.input_buf3, vs.use_worktree, vs.new_auto_approve
                                 vs.input_mode = ""
-                                do_create_new(lbl, ws_d, prm, in_detached_win=False, use_worktree=n_wt)
+                                do_create_new(lbl, ws_d, prm, in_detached_win=False, use_worktree=n_wt, auto_approve=n_aa)
                             elif ev.key in ("CTRL_E", "CTRL_B", "OPT_O", "CTRL_O"):
-                                lbl, ws_d, prm, n_wt = vs.input_buf, vs.input_buf2, vs.input_buf3, vs.use_worktree
+                                lbl, ws_d, prm, n_wt, n_aa = vs.input_buf, vs.input_buf2, vs.input_buf3, vs.use_worktree, vs.new_auto_approve
                                 vs.input_mode = ""
-                                do_create_new(lbl, ws_d, prm, in_detached_win=True, use_worktree=n_wt)
+                                do_create_new(lbl, ws_d, prm, in_detached_win=True, use_worktree=n_wt, auto_approve=n_aa)
                             elif ev.key == "CTRL_U":
                                 if vs.input_mode == "new_name":
                                     vs.input_buf = ""
@@ -3624,6 +3989,14 @@ def run_tui(initial_view: str = "grid") -> int:
                                 elif k == "NEXT_SESSION":
                                     if len(visible) > 1:
                                         enter_stage_for((vs.selected_idx + 1) % len(visible), visible)
+                                elif k.startswith("JUMP_") and k[5:].isdigit():
+                                    do_jump_to_index(int(k[5:]), visible)
+                                elif k == "REORDER_UP":
+                                    do_reorder_session(-1, visible)
+                                elif k == "REORDER_DOWN":
+                                    do_reorder_session(+1, visible)
+                                elif k == "CTRL_S":
+                                    do_toggle_auto_approve(cur_target)
                                 elif k == "CTRL_Y":
                                     do_copy_terminal_or_reply(cur_target)
                                 elif k == "CTRL_V":
@@ -3804,6 +4177,14 @@ def run_tui(initial_view: str = "grid") -> int:
                             elif k == "NEXT_SESSION":
                                 if len(visible) > 1:
                                     enter_stage_for((vs.selected_idx + 1) % len(visible), visible)
+                            elif k.startswith("JUMP_") and k[5:].isdigit():
+                                do_jump_to_index(int(k[5:]), visible)
+                            elif k == "REORDER_UP":
+                                do_reorder_session(-1, visible)
+                            elif k == "REORDER_DOWN":
+                                do_reorder_session(+1, visible)
+                            elif k == "CTRL_S":
+                                do_toggle_auto_approve(cur_target)
                             elif k == "CTRL_Y":
                                 do_copy_terminal_or_reply(cur_target)
                             elif k == "CTRL_N" and cur_target is not None:
@@ -4054,6 +4435,26 @@ def run_tui(initial_view: str = "grid") -> int:
                             vs.selected_idx = len(visible) - 1
                             vs.follow_selection = True
                             dirty = True
+                    elif k == "PREV_SESSION":
+                        if visible:
+                            vs.selected_idx = (vs.selected_idx - 1) % len(visible)
+                            vs.follow_selection = True
+                            dirty = True
+                    elif k == "NEXT_SESSION":
+                        if visible:
+                            vs.selected_idx = (vs.selected_idx + 1) % len(visible)
+                            vs.follow_selection = True
+                            dirty = True
+                    elif k.startswith("JUMP_") and k[5:].isdigit():
+                        do_jump_to_index(int(k[5:]), visible)
+                    elif len(k) == 1 and "1" <= k <= "9":
+                        do_jump_to_index(int(k), visible)
+                    elif k in ("REORDER_UP", "<"):
+                        do_reorder_session(-1, visible)
+                    elif k in ("REORDER_DOWN", ">"):
+                        do_reorder_session(+1, visible)
+                    elif k in ("u", "U", "CTRL_S"):
+                        do_toggle_auto_approve(cur_target)
                     elif k == "ENTER":
                         enter_stage_for(vs.selected_idx, visible)
                     elif k in ("CTRL_F", "F", "y", "Y"):

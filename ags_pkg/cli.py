@@ -627,6 +627,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_nf = sub.add_parser("notify", help="View or set background task completion / question alert mode")
     p_nf.add_argument("mode", nargs="?", choices=("bell", "desktop", "off"), default="", help="Alert mode (bell, desktop, or off)")
 
+    # wrap (spawn external CLI session inside an ags-pty-daemon socket from second zero for zero-interruption docking!)
+    p_wrap = sub.add_parser("wrap", help="Run agy/claude/codex/pi inside an ags PTY socket so ^D docks mid-turn without interrupting work")
+    p_wrap.add_argument("provider", nargs="?", choices=("agy", "claude", "codex", "pi"), default="agy", help="Agent CLI to launch")
+    p_wrap.add_argument("-t", "--title", default="", help="Optional session title")
+    p_wrap.add_argument("--auto-safe", action="store_true", help="Enable safeguarded Auto-Approve (--dangerously-skip-permissions + AGS_AUTO_SAFE)")
+
     # snapshot
     p_snap = sub.add_parser("snapshot", help="Render a static Truecolor TUI frame to stdout")
     p_snap.add_argument("--view", choices=("grid", "constellation", "stage"), default="grid")
@@ -859,6 +865,38 @@ def cmd_worktrees(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_wrap(args: argparse.Namespace) -> int:
+    """Launch `agy`/`claude`/`codex`/`pi` in the current terminal backed by `ags-pty-daemon` so `^D` docks losslessly mid-turn."""
+    from .data import AgsState
+    from .pty_daemon import run_attach_client, spawn_pty_daemon
+
+    ws = os.getcwd()
+    prov = args.provider if args.provider in ("agy", "claude", "codex", "pi") else "agy"
+    label = (args.title or "").strip() or f"{os.path.basename(ws.rstrip('/')) or prov} ({prov})"
+    sz = shutil.get_terminal_size((120, 36))
+    auto_s = bool(getattr(args, "auto_safe", False))
+    ok, sock_or_err, short_key = spawn_pty_daemon(
+        conversation_id=None,
+        title=label,
+        workspace=ws,
+        provider=prov,
+        cols=sz.columns,
+        rows=sz.lines,
+        auto_approve=auto_s,
+    )
+    if not ok:
+        print(style(f"✗ Failed to wrap {prov}: {sock_or_err}", fg=FG_RED), file=sys.stderr)
+        return 1
+    st = AgsState.load()
+    if args.title:
+        st.custom_names[short_key] = label
+    st.workspaces[short_key] = ws
+    if auto_s:
+        st.auto_approve.add(short_key)
+    st.save()
+    return run_attach_client(sock_or_err, title=label, provider=prov)
+
+
 def cmd_notify(args: argparse.Namespace) -> int:
     from .data import AgsState
 
@@ -953,6 +991,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_worktrees(args)
     if cmd == "notify":
         return cmd_notify(args)
+    if cmd == "wrap":
+        return cmd_wrap(args)
     if cmd == "splash":
         return cmd_splash(args)
     if cmd == "snapshot":

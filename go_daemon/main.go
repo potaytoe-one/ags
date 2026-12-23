@@ -46,6 +46,7 @@ type serveConfig struct {
 	cols               int
 	rows               int
 	forkSession        bool
+	autoApprove        bool
 	autoSlash          string
 	parentCID          string
 	respawnParentCID   string
@@ -123,6 +124,10 @@ type daemonServer struct {
 	autoSlashSentTs     float64
 	resolvedAtTs        float64
 	parentRespawned     bool
+	autoApproveEnabled  bool
+	waitingDecision     bool
+	decisionText        string
+	lastAutoApproveTs   float64
 
 	doneCh   chan struct{}
 	doneOnce sync.Once
@@ -189,11 +194,14 @@ func (d *daemonServer) writeMetaLocked() {
 		"sock":        d.sockPath,
 		"tcp_addr":    d.tcpAddr,
 		"started_at":  d.startedAt,
-		"last_out_ts": d.lastOutTs,
-		"last_in_ts":  d.lastInTs,
-		"busy":        d.isGenuinelyBusyLocked(nowW),
-		"daemon":      true,
-		"engine":      "go",
+		"last_out_ts":      d.lastOutTs,
+		"last_in_ts":       d.lastInTs,
+		"busy":             d.isGenuinelyBusyLocked(nowW),
+		"waiting_decision": d.waitingDecision,
+		"decision_text":    d.decisionText,
+		"auto_approve":     d.autoApproveEnabled,
+		"daemon":           true,
+		"engine":           "go",
 	}
 	payload, err := json.Marshal(meta)
 	if err != nil {
@@ -340,6 +348,7 @@ func (d *daemonServer) housekeepingLoop() {
 
 	lastDecay := time.Now()
 	lastProbe := time.Time{}
+	lastDecisionCheck := time.Time{}
 
 	for {
 		select {
@@ -354,6 +363,48 @@ func (d *daemonServer) housekeepingLoop() {
 				d.recentOutBytes = int(float64(d.recentOutBytes) * 0.35)
 				lastDecay = nowT
 				if d.lastOutTs > 0 && (nowW-d.lastOutTs) < 4.0 {
+					d.writeMetaLocked()
+				}
+			}
+
+			// Detect paused tool-approval / decision prompts & apply safeguarded Auto-Approve when armed
+			var autoApproveBytes []byte
+			if d.firstOutTs > 0 && (lastDecisionCheck.IsZero() || nowT.Sub(lastDecisionCheck) >= 220*time.Millisecond) {
+				lastDecisionCheck = nowT
+				if !d.isGenuinelyBusyLocked(nowW) && (nowW-d.lastOutTs) >= 0.45 {
+					var nonBlank []string
+					for r := 0; r < d.vt.Rows; r++ {
+						ln := strings.TrimSpace(rowPlainText(d.vt.Grid[r]))
+						if ln != "" {
+							nonBlank = append(nonBlank, ln)
+						}
+					}
+					tailRows := nonBlank
+					if len(tailRows) > 16 {
+						tailRows = tailRows[len(tailRows)-16:]
+					}
+					isWait, dTxt, appKeys := detectVTDecisionPrompt(tailRows, d.cfg.provider)
+					if isWait && d.autoApproveEnabled && appKeys != "" {
+						danger := checkDangerousApproval(tailRows)
+						if danger != "" {
+							dTxt = "SAFEGUARD PAUSED (" + danger + "): " + dTxt
+						} else if (nowW - d.lastAutoApproveTs) >= 1.4 {
+							autoApproveBytes = []byte(appKeys)
+							d.lastAutoApproveTs = nowW
+							d.lastInTs = nowW
+							d.lastSubmitTs = nowW
+							isWait = false
+							dTxt = ""
+						}
+					}
+					if isWait != d.waitingDecision || dTxt != d.decisionText {
+						d.waitingDecision = isWait
+						d.decisionText = dTxt
+						d.writeMetaLocked()
+					}
+				} else if d.waitingDecision {
+					d.waitingDecision = false
+					d.decisionText = ""
 					d.writeMetaLocked()
 				}
 			}
@@ -438,6 +489,9 @@ func (d *daemonServer) housekeepingLoop() {
 			curResolved := d.resolvedCID
 			d.mu.Unlock()
 
+			if len(autoApproveBytes) > 0 {
+				d.writeMaster(autoApproveBytes)
+			}
 			if len(toWrite) > 0 {
 				d.writeMaster(toWrite)
 				if len(sleepWrite) > 0 {
@@ -658,6 +712,22 @@ func (d *daemonServer) handleConn(conn net.Conn) {
 			out, _ := json.Marshal(map[string]any{"ok": true, "seeded": seeded, "sb_len": sbLen})
 			_, _ = conn.Write(append(out, '\n'))
 
+		case "set_auto_approve":
+			en, _ := req["enabled"].(bool)
+			d.mu.Lock()
+			d.autoApproveEnabled = en
+			d.writeMetaLocked()
+			d.mu.Unlock()
+			out, _ := json.Marshal(map[string]any{"ok": true, "auto_approve": en})
+			_, _ = conn.Write(append(out, '\n'))
+
+		case "shutdown":
+			_, _ = conn.Write([]byte("{\"ok\":true}\n"))
+			d.pty.Terminate()
+			d.signalStop()
+			_ = conn.Close()
+			return
+
 		case "detach_kick":
 			var kicked []string
 			var toClose []*rawClient
@@ -749,10 +819,13 @@ func (d *daemonServer) handleConn(conn net.Conn) {
 					"engine":       "go",
 					"seq":          d.vt.Seq,
 					"cid":          repCID,
-					"detached":     len(ext) > 0,
-					"detached_tty": detTTY,
-					"busy":         isBusy,
-					"last_out_ts":  d.lastOutTs,
+					"detached":         len(ext) > 0,
+					"detached_tty":     detTTY,
+					"busy":             isBusy,
+					"waiting_decision": d.waitingDecision,
+					"decision_text":    d.decisionText,
+					"auto_approve":     d.autoApproveEnabled,
+					"last_out_ts":      d.lastOutTs,
 					"last_in_ts":   d.lastInTs,
 					"sb_len":       d.vt.ScrollbackLen(),
 					"pushed_sb":    d.vt.TotalPushedScrollback,
@@ -783,10 +856,13 @@ func (d *daemonServer) handleConn(conn net.Conn) {
 					"native_sb":    d.vt.NativePushedSB,
 					"sb_epoch":     d.vt.SBEpoch,
 					"off":          actualOff,
-					"detached":     len(ext) > 0,
-					"detached_tty": detTTY,
-					"busy":         isBusy,
-					"last_out_ts":  d.lastOutTs,
+					"detached":         len(ext) > 0,
+					"detached_tty":     detTTY,
+					"busy":             isBusy,
+					"waiting_decision": d.waitingDecision,
+					"decision_text":    d.decisionText,
+					"auto_approve":     d.autoApproveEnabled,
+					"last_out_ts":      d.lastOutTs,
 					"last_in_ts":   d.lastInTs,
 					"rle":          rleRows,
 				}
@@ -951,6 +1027,9 @@ func buildChildCommand(cfg serveConfig) []string {
 	cmd := []string{cfg.binPath}
 	switch cfg.provider {
 	case "claude":
+		if cfg.autoApprove {
+			cmd = append(cmd, "--dangerously-skip-permissions")
+		}
 		if cfg.cid != "" {
 			cmd = append(cmd, "--resume", cfg.cid)
 			if cfg.forkSession {
@@ -966,8 +1045,13 @@ func buildChildCommand(cfg serveConfig) []string {
 			cmd = append(cmd, cfg.initialPrompt)
 		}
 	case "codex":
+		cxFlags := []string{"--no-daemon", "--no-alt-screen"}
+		if cfg.autoApprove {
+			cxFlags = append(cxFlags, "--full-auto")
+		}
 		if cfg.cid != "" && cfg.forkSession {
-			cmd = append(cmd, "fork", "--no-daemon", "--no-alt-screen")
+			cmd = append(cmd, "fork")
+			cmd = append(cmd, cxFlags...)
 			for _, d := range cfg.extraDirs {
 				if st, err := os.Stat(d); err == nil && st.IsDir() {
 					cmd = append(cmd, "--add-dir", d)
@@ -975,7 +1059,8 @@ func buildChildCommand(cfg serveConfig) []string {
 			}
 			cmd = append(cmd, cfg.cid)
 		} else if cfg.cid != "" {
-			cmd = append(cmd, "resume", "--no-daemon", "--no-alt-screen")
+			cmd = append(cmd, "resume")
+			cmd = append(cmd, cxFlags...)
 			for _, d := range cfg.extraDirs {
 				if st, err := os.Stat(d); err == nil && st.IsDir() {
 					cmd = append(cmd, "--add-dir", d)
@@ -983,7 +1068,7 @@ func buildChildCommand(cfg serveConfig) []string {
 			}
 			cmd = append(cmd, cfg.cid)
 		} else {
-			cmd = append(cmd, "--no-daemon", "--no-alt-screen")
+			cmd = append(cmd, cxFlags...)
 			for _, d := range cfg.extraDirs {
 				if st, err := os.Stat(d); err == nil && st.IsDir() {
 					cmd = append(cmd, "--add-dir", d)
@@ -1008,6 +1093,9 @@ func buildChildCommand(cfg serveConfig) []string {
 			cmd = append(cmd, cfg.initialPrompt)
 		}
 	default:
+		if cfg.autoApprove {
+			cmd = append(cmd, "--dangerously-skip-permissions")
+		}
 		if cfg.cid != "" {
 			cmd = append(cmd, "--conversation", cfg.cid)
 		}
@@ -1023,14 +1111,33 @@ func buildChildCommand(cfg serveConfig) []string {
 	return cmd
 }
 
-func filterChildEnv() []string {
+func filterChildEnv(autoApprove bool) []string {
 	raw := os.Environ()
-	out := make([]string, 0, len(raw)+2)
+	out := make([]string, 0, len(raw)+4)
+	pathVal := ""
 	for _, kv := range raw {
-		if strings.HasPrefix(kv, "TERM=") || strings.HasPrefix(kv, "COLORTERM=") || strings.HasPrefix(kv, "NO_COLOR=") {
+		if strings.HasPrefix(kv, "TERM=") || strings.HasPrefix(kv, "COLORTERM=") || strings.HasPrefix(kv, "NO_COLOR=") || strings.HasPrefix(kv, "AGS_AUTO_SAFE=") {
+			continue
+		}
+		if strings.HasPrefix(kv, "PATH=") {
+			pathVal = kv[5:]
 			continue
 		}
 		out = append(out, kv)
+	}
+	if autoApprove {
+		safebin := ensureAutoSafeShimDir()
+		if safebin != "" {
+			if pathVal != "" {
+				pathVal = safebin + string(os.PathListSeparator) + pathVal
+			} else {
+				pathVal = safebin
+			}
+		}
+		out = append(out, "AGS_AUTO_SAFE=1")
+	}
+	if pathVal != "" {
+		out = append(out, "PATH="+pathVal)
 	}
 	out = append(out, "TERM=xterm-256color", "COLORTERM=truecolor")
 	return out
@@ -1072,7 +1179,7 @@ func runServe(cfg serveConfig) int {
 	}
 
 	argv := buildChildCommand(cfg)
-	ptySess, err := startChildSession(argv, cfg.workspace, filterChildEnv(), cfg.cols, cfg.rows)
+	ptySess, err := startChildSession(argv, cfg.workspace, filterChildEnv(cfg.autoApprove), cfg.cols, cfg.rows)
 	if err != nil {
 		_ = listener.Close()
 		_ = os.Remove(sockPath)
@@ -1113,6 +1220,7 @@ func runServe(cfg serveConfig) int {
 		autoSlashStage:      stage,
 		postSlashPromptSent: !(cfg.autoSlash != "" && cfg.initialPrompt != ""),
 		parentRespawned:     cfg.respawnParentCID == "",
+		autoApproveEnabled:  cfg.autoApprove,
 		doneCh:              make(chan struct{}),
 	}
 
@@ -1260,6 +1368,8 @@ func parseServeArgs(args []string) (serveConfig, error) {
 			}
 		case "--fork-session":
 			cfg.forkSession = true
+		case "--auto-approve":
+			cfg.autoApprove = true
 		case "--auto-slash":
 			v, err := nextVal()
 			if err != nil {
@@ -1305,7 +1415,7 @@ func parseServeArgs(args []string) (serveConfig, error) {
 
 func main() {
 	if len(os.Args) >= 2 && os.Args[1] == "--version" {
-		fmt.Println("ags-pty-daemon 1.3.0 (go native)")
+		fmt.Println("ags-pty-daemon 1.4.0 (go native)")
 		os.Exit(0)
 	}
 	if len(os.Args) < 2 || os.Args[1] != "serve" {
