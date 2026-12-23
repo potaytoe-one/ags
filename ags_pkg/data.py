@@ -825,12 +825,15 @@ def _detect_pending_question(tail_steps: list[dict[str, Any]]) -> tuple[str, lis
             continue
         tcs = st.get("tool_calls")
         if isinstance(tcs, list):
-            for tc in tcs:
+            later_planner = any(
+                s.get("type") == "PLANNER_RESPONSE" for s in after_steps[i + 1 :]
+            )
+            done_generics = sum(
+                1 for s in after_steps[i + 1 :] if s.get("type") == "GENERIC"
+            )
+            for ask_idx, tc in enumerate(tcs):
                 if isinstance(tc, dict) and tc.get("name") == "ask_question":
-                    later_planner = any(
-                        s.get("type") == "PLANNER_RESPONSE" for s in after_steps[i + 1 :]
-                    )
-                    if not later_planner:
+                    if not later_planner and done_generics <= ask_idx:
                         raw_args = tc.get("args") or {}
                         args = (
                             {k: _decode_arg(v) for k, v in raw_args.items()}
@@ -3699,7 +3702,8 @@ def load_sessions(
             or bool(lm_s and getattr(lm_s, "auto_approve", False))
         )
         pty_wait = bool(s.is_live and lm_s and getattr(lm_s, "waiting_decision", False))
-        q_wait = bool(s.is_live and s.pending_question and s.question_kind in ("tool", "approval"))
+        allowed_q_kinds = ("tool",) if (lm_s and lm_s.backend == "pty") else ("tool", "approval")
+        q_wait = bool(s.is_live and s.pending_question and s.question_kind in allowed_q_kinds)
         s.needs_decision = bool((pty_wait or q_wait) and not s.disabled)
         if s.needs_decision:
             det_txt = str(getattr(lm_s, "decision_text", "") or "").strip() if (pty_wait and lm_s) else ""

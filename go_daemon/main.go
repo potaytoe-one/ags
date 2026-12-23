@@ -371,7 +371,8 @@ func (d *daemonServer) housekeepingLoop() {
 			var autoApproveBytes []byte
 			if d.firstOutTs > 0 && (lastDecisionCheck.IsZero() || nowT.Sub(lastDecisionCheck) >= 220*time.Millisecond) {
 				lastDecisionCheck = nowT
-				if !d.isGenuinelyBusyLocked(nowW) && (nowW-d.lastOutTs) >= 0.45 {
+				recentlyAnswered := d.lastSubmitTs > 0 && (nowW-d.lastSubmitTs) < 1.25 && d.lastOutTs <= d.lastSubmitTs+0.05
+				if !recentlyAnswered && !d.isGenuinelyBusyLocked(nowW) && (nowW-d.lastOutTs) >= 0.45 {
 					var nonBlank []string
 					for r := 0; r < d.vt.Rows; r++ {
 						ln := strings.TrimSpace(rowPlainText(d.vt.Grid[r]))
@@ -625,6 +626,12 @@ func (d *daemonServer) handleConn(conn net.Conn) {
 					} else {
 						d.lastTypeEchoTs = nowIn
 					}
+					if d.waitingDecision && bytes.ContainsAny(rawIn, "\r\n\x1b\x03yYnN") {
+						d.waitingDecision = false
+						d.decisionText = ""
+						d.lastSubmitTs = nowIn
+						d.writeMetaLocked()
+					}
 					d.mu.Unlock()
 				}
 			}
@@ -636,8 +643,15 @@ func (d *daemonServer) handleConn(conn net.Conn) {
 			keys, _ := req["keys"].(string)
 			if keys != "" {
 				d.writeMaster([]byte(keys))
+				nowIn := nowSec()
 				d.mu.Lock()
-				d.lastInTs = nowSec()
+				d.lastInTs = nowIn
+				if d.waitingDecision {
+					d.waitingDecision = false
+					d.decisionText = ""
+					d.lastSubmitTs = nowIn
+					d.writeMetaLocked()
+				}
 				d.mu.Unlock()
 			}
 			_, _ = conn.Write([]byte("{\"ok\":true}\n"))

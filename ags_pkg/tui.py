@@ -827,6 +827,33 @@ def run_tui(initial_view: str = "grid") -> int:
     prev_decision_cids: set[str] = {
         s.conversation_id for s in all_sessions if s.needs_decision and not s.disabled
     }
+    decision_dismissed_until: dict[str, float] = {}
+
+    def _dismiss_decision_immediately(target_s: SessionRecord | None) -> None:
+        if target_s is None:
+            return
+        was_dec = bool(
+            target_s.needs_decision
+            or (vs.pty_snap is not None and getattr(vs.pty_snap, "waiting_decision", False))
+            or (target_s.pending_question and target_s.question_kind in ("tool", "approval"))
+        )
+        if not was_dec:
+            return
+        decision_dismissed_until[target_s.conversation_id] = time.monotonic() + 3.5
+        target_s.needs_decision = False
+        target_s.decision_prompt = ""
+        if target_s.question_kind in ("tool", "approval"):
+            target_s.pending_question = ""
+            target_s.question_kind = ""
+            target_s.question_options = []
+        target_s.is_thinking = True
+        target_s.session_state = "busy"
+        if vs.pty_snap is not None:
+            vs.pty_snap.waiting_decision = False
+            vs.pty_snap.decision_text = ""
+        if vs.toast_kind == "decision" and (not vs.toast_cid or vs.toast_cid == target_s.conversation_id):
+            vs.toast_msg = ""
+            vs.toast_cid = ""
 
     def _is_pty_daemon_alive(sock_p: str) -> bool:
         if not sock_p:
@@ -1145,7 +1172,15 @@ def run_tui(initial_view: str = "grid") -> int:
                             s.is_thinking = True
                     except (OSError, ValueError):
                         pass
-            q_wait_live = bool(s.is_live and s.pending_question and s.question_kind in ("tool", "approval"))
+            allowed_qk = ("tool",) if s.mux_backend == "pty" else ("tool", "approval")
+            q_wait_live = bool(s.is_live and s.pending_question and s.question_kind in allowed_qk)
+            dismiss_exp = decision_dismissed_until.get(s.conversation_id, 0.0)
+            if dismiss_exp > 0:
+                if time.monotonic() < dismiss_exp:
+                    pty_wait_live = False
+                    q_wait_live = False
+                else:
+                    decision_dismissed_until.pop(s.conversation_id, None)
             s.needs_decision = bool((pty_wait_live or q_wait_live) and s.is_live and not s.disabled)
             if s.needs_decision:
                 s.decision_prompt = pty_dec_txt or s.pending_question or "Waiting for your decision"
@@ -4100,6 +4135,7 @@ def run_tui(initial_view: str = "grid") -> int:
                                     # Esc belongs 100% exclusively to the live terminal (cancelling turns, closing /usage,
                                     # /model, /agents, slash menus, clearing input). Return to Board uses Ctrl+G (^G).
                                     pty_client.send_input(b"\x1b")
+                                    _dismiss_decision_immediately(cur_target)
                                     pty_unsubmitted_chars = 0
                                     last_pty_esc_ts = 0.0
                                     dirty = True
@@ -4189,6 +4225,10 @@ def run_tui(initial_view: str = "grid") -> int:
                                         # Only return to live bottom prompt when user actually types at the prompt!
                                         if vs.stage_scroll > 0 and is_typing_key:
                                             vs.stage_scroll = 0
+                                        if cur_target is not None and (
+                                            k == "ENTER" or (len(k) == 1 and k in ("y", "Y", "n", "N"))
+                                        ):
+                                            _dismiss_decision_immediately(cur_target)
                                         if cur_target is not None and k == "ENTER":
                                             _record_user_engagement(cur_target, save_now=True, latch_top_left=True)
                                             visible = _filter_sessions(all_sessions, vs, state.pinned_slots)

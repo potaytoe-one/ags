@@ -1047,7 +1047,8 @@ def run_daemon(
             # Detect paused tool-approval / decision prompts & apply safeguarded Auto-Approve when armed
             if first_out_ts > 0 and (now_m - last_decision_check_mono) >= 0.32:
                 last_decision_check_mono = now_m
-                if not _is_genuinely_busy(now_wall) and (now_wall - last_out_ts) >= 0.45:
+                recently_answered = last_submit_ts > 0 and (now_wall - last_submit_ts) < 1.25 and last_out_ts <= last_submit_ts + 0.05
+                if not recently_answered and not _is_genuinely_busy(now_wall) and (now_wall - last_out_ts) >= 0.45:
                     all_nonblank = [
                         ln
                         for ln in ("".join(c[0] for c in vt.grid[r] if c[0]).strip() for r in range(vt.rows))
@@ -1354,6 +1355,11 @@ def run_daemon(
                                     last_submit_ts = now_in
                                 else:
                                     last_type_echo_ts = now_in
+                                if waiting_decision and any(ch in raw_in for ch in (b"\r", b"\n", b"\x1b", b"\x03", b"y", b"Y", b"n", b"N")):
+                                    waiting_decision = False
+                                    decision_text = ""
+                                    last_submit_ts = now_in
+                                    _write_meta()
                             except ValueError:
                                 pass
                         if req.get("ack"):
