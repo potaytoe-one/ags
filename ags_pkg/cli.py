@@ -115,8 +115,9 @@ def cmd_list(args: argparse.Namespace) -> int:
     # Top @programmergrind header bar
     left_hdr = (
         style("0:ags*", fg=FG_CORAL, bold=True)
+        + style(f" v{__version__}", fg=FG_CYAN, bold=True)
         + style(" · ", fg=FG_DIM)
-        + style(f"mux:{mux}", fg=FG_CYAN)
+        + style(f"mux:{mux}", fg=FG_SUB)
     )
     right_hdr = (
         style(f"{n_agy} agy", fg=FG_AGY, bold=True)

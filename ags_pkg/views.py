@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 from typing import Any
 
+from . import __version__
 from .ansi import (
     BG_CANVAS,
     BG_CARD,
@@ -416,13 +417,26 @@ def _draw_top_bars(
     canvas.fill_rect(0, 0, w, 1, bg=BG_TOPBAR)
     canvas.fill_rect(0, 1, w, 1, bg=BG_RIBBON)
 
-    # Row 0 Left: 0:ags* · ~/developer + mux + view badge + filter badge
+    # Reserve far top-right ` v<version> ` badge first so it is ALWAYS visible at every window width!
+    ver_pill = f" v{__version__} "
+    ver_w = str_width(ver_pill)
+    ver_x = max(1, w - ver_w - 1) if w >= 36 else w
+    left_pill_cap = max(24, ver_x - 1)
+
+    # Row 0 Left: 0:ags* · ~/developer + view badge + filter badges
     cx = 1
     cx += canvas.put_text(cx, 0, "0:ags*", fg=FG_CORAL, bg=BG_TOPBAR, bold=True)
     cx += canvas.put_text(cx, 0, " · ", fg=FG_DIM, bg=BG_TOPBAR)
     cwd_short = _short_path(os.getcwd())
-    cx += canvas.put_text(cx, 0, cwd_short, max_w=24, fg=FG_SUB, bg=BG_TOPBAR)
+    cx += canvas.put_text(cx, 0, cwd_short, max_w=min(20, max(6, left_pill_cap - cx - 16)), fg=FG_SUB, bg=BG_TOPBAR)
     cx += 2
+
+    def _draw_r0_pill(lbl_p: str, fg_p: str, bg_p: str, bold_p: bool, act_p: str) -> None:
+        nonlocal cx
+        pw_p = str_width(lbl_p)
+        if cx + 1 + pw_p <= left_pill_cap:
+            cx += 1
+            cx += canvas.draw_pill(cx, 0, lbl_p, fg=fg_p, bg=bg_p, bold=bold_p, action=act_p)
 
     if vs.view_mode == "stage":
         view_label = " ↗ FULL TERM " if vs.stage_zoom else " ▣ TERMINAL "
@@ -432,39 +446,23 @@ def _draw_top_bars(
         view_label = " ✦ TOPOLOGY "
     else:
         view_label = " ▣ BOARD "
-    cx += canvas.draw_pill(
-        cx,
-        0,
-        view_label,
-        fg=FG_GOLD if vs.show_archive else FG_BOLD,
-        bg=BG_PILL_BUSY if vs.show_archive else (BG_PILL_CORAL if vs.view_mode in ("constellation", "stage") else BG_PILL_ACTIVE),
-        bold=True,
-        action="toggle_archive" if vs.show_archive else "toggle_view",
-    )
+    if cx + str_width(view_label) <= left_pill_cap:
+        cx += canvas.draw_pill(
+            cx,
+            0,
+            view_label,
+            fg=FG_GOLD if vs.show_archive else FG_BOLD,
+            bg=BG_PILL_BUSY if vs.show_archive else (BG_PILL_CORAL if vs.view_mode in ("constellation", "stage") else BG_PILL_ACTIVE),
+            bold=True,
+            action="toggle_archive" if vs.show_archive else "toggle_view",
+        )
 
     if vs.search_query:
-        cx += 1
-        cx += canvas.draw_pill(
-            cx,
-            0,
-            f" ⌕ {truncate_to_width(vs.search_query, 16)} ✕ ",
-            fg=FG_GOLD,
-            bg=BG_PILL_BOOT_ON,
-            action="clear_search",
-        )
+        _draw_r0_pill(f" ⌕ {truncate_to_width(vs.search_query, 16)} ✕ ", FG_GOLD, BG_PILL_BOOT_ON, False, "clear_search")
     if vs.hide_disabled and vs.disabled_hidden_count > 0:
-        cx += 1
-        cx += canvas.draw_pill(
-            cx,
-            0,
-            f" ⊘ {vs.disabled_hidden_count} hidden ",
-            fg=FG_MUTED,
-            bg=BG_PILL,
-            action="toggle_hide_disabled",
-        )
+        _draw_r0_pill(f" ⊘ {vs.disabled_hidden_count} hidden ", FG_MUTED, BG_PILL, False, "toggle_hide_disabled")
 
     # Provider filter pill (`ALL` | `agy` | `claude` | `codex` | `pi`)
-    cx += 1
     if vs.provider_filter == "agy":
         pf_lbl, pf_fg, pf_bg = " ● agy only (g) ", FG_AGY, BG_PILL_AGY
     elif vs.provider_filter == "claude":
@@ -475,19 +473,10 @@ def _draw_top_bars(
         pf_lbl, pf_fg, pf_bg = " ● pi only (g) ", FG_PI, BG_PILL_PI
     else:
         pf_lbl, pf_fg, pf_bg = " all agents (g) ", FG_SUB, BG_PILL
-    cx += canvas.draw_pill(cx, 0, pf_lbl, fg=pf_fg, bg=pf_bg, bold=(vs.provider_filter != "all"), action="cycle_provider_filter")
+    _draw_r0_pill(pf_lbl, pf_fg, pf_bg, (vs.provider_filter != "all"), "cycle_provider_filter")
 
     if vs.view_mode == "grid":
-        cx += 1
-        cx += canvas.draw_pill(
-            cx,
-            0,
-            f" ⊞ {vs.board_cards}/board (-/+) ",
-            fg=FG_IDLE,
-            bg=BG_PILL_IDLE,
-            bold=True,
-            action="cycle_board_cards",
-        )
+        _draw_r0_pill(f" ⊞ {vs.board_cards}/board (-/+) ", FG_IDLE, BG_PILL_IDLE, True, "cycle_board_cards")
 
     n_archived = sum(1 for s in all_sessions if s.is_archived)
     n_open = sum(1 for s in all_sessions if (s.is_live or s.sending_prompt or s.is_thinking) and not s.is_archived)
@@ -495,68 +484,57 @@ def _draw_top_bars(
         1 for s in all_sessions if not (s.is_live or s.sending_prompt or s.is_thinking) and not s.is_archived
     )
     if not vs.show_archive:
-        cx += 1
+        n_decide = sum(1 for s in all_sessions if s.is_live and not s.disabled and not s.is_archived and s.needs_decision)
+        if n_decide > 0 or vs.only_questions:
+            dec_lbl = f" ⚠ {n_decide} waiting (Q) " if n_decide > 0 else " ⚠ Waiting filter (Q) "
+            _draw_r0_pill(dec_lbl, FG_BOLD, BG_PILL_CORAL if n_decide > 0 else BG_PILL_BUSY, True, "toggle_only_questions")
         open_filter_lbl = (
             f" ● {n_open} live (w) "
             if vs.only_open_windows
             else f" ○ +{n_closed} closed (w) "
         )
-        cx += canvas.draw_pill(
-            cx,
-            0,
+        _draw_r0_pill(
             open_filter_lbl,
-            fg=FG_PILL_RESUME if vs.only_open_windows else FG_GOLD,
-            bg=BG_PILL_RESUME if vs.only_open_windows else BG_PILL_BUSY,
-            bold=True,
-            action="toggle_only_open",
+            FG_PILL_RESUME if vs.only_open_windows else FG_GOLD,
+            BG_PILL_RESUME if vs.only_open_windows else BG_PILL_BUSY,
+            True,
+            "toggle_only_open",
         )
-    cx += 1
     arch_pill_lbl = (
         f" ← BACK TO BOARD ({n_open} active · z/Esc) "
         if vs.show_archive
         else f" ⊘ Archive: {n_archived} (z) "
     )
-    cx += canvas.draw_pill(
-        cx,
-        0,
+    _draw_r0_pill(
         arch_pill_lbl,
-        fg=FG_BOLD if vs.show_archive else (FG_GOLD if n_archived else FG_MUTED),
-        bg=BG_PILL_CORAL if vs.show_archive else BG_PILL,
-        bold=vs.show_archive or bool(n_archived),
-        action="toggle_archive",
+        FG_BOLD if vs.show_archive else (FG_GOLD if n_archived else FG_MUTED),
+        BG_PILL_CORAL if vs.show_archive else BG_PILL,
+        vs.show_archive or bool(n_archived),
+        "toggle_archive",
     )
     if not vs.show_archive:
-        cx += 1
         if vs.notify_mode == "desktop":
             nf_lbl, nf_fg, nf_bg = " ✦ Alert (!) ", FG_GOLD, BG_PILL_BOOT_ON
         elif vs.notify_mode == "off":
             nf_lbl, nf_fg, nf_bg = " ⊘ Mute (!) ", FG_MUTED, BG_PILL
         else:
             nf_lbl, nf_fg, nf_bg = " ♪ Bell (!) ", FG_CYAN, BG_PILL
-        cx += canvas.draw_pill(
-            cx,
-            0,
-            nf_lbl,
-            fg=nf_fg,
-            bg=nf_bg,
-            bold=(vs.notify_mode == "desktop"),
-            action="cycle_notify_mode",
-        )
-        n_decide = sum(1 for s in all_sessions if s.is_live and not s.disabled and not s.is_archived and s.needs_decision)
-        if n_decide > 0 or vs.only_questions:
-            cx += 1
-            dec_lbl = f" ⚠ {n_decide} waiting (Q) " if n_decide > 0 else " ⚠ Waiting filter (Q) "
-            cx += canvas.draw_pill(
-                cx,
-                0,
-                dec_lbl,
-                fg=FG_BOLD,
-                bg=BG_PILL_CORAL if n_decide > 0 else BG_PILL_BUSY,
-                bold=True,
-                action="toggle_only_questions",
-            )
+        _draw_r0_pill(nf_lbl, nf_fg, nf_bg, (vs.notify_mode == "desktop"), "cycle_notify_mode")
 
-    # Row 0 Right: counts across LIVE sessions (never counting dead closed chats as "idle"!)
+    # Row 0 Right: always-visible top-right `v<version>` pill + live status counts to its left!
+    right_edge = w - 1
+    if w >= 36:
+        canvas.draw_pill(
+            ver_x,
+            0,
+            ver_pill,
+            fg=FG_CYAN,
+            bg=BG_PILL_AGY,
+            bold=True,
+            action="toggle_help",
+        )
+        right_edge = ver_x - 2
+
     live_pool = [s for s in all_sessions if (s.is_live or s.sending_prompt or s.is_thinking) and not s.disabled]
     n_agy = sum(1 for s in live_pool if s.provider == "agy")
     n_claude = sum(1 for s in live_pool if s.provider == "claude")
@@ -585,8 +563,8 @@ def _draw_top_bars(
         f"✻ {n_busy} busy · ● {n_done} completed · ● {n_idle} idle · ↓ {format_tokens(tot_tokens)}"
     )
     rw = str_width(right_str)
-    if w - rw - 2 > cx + 2:
-        rx = w - rw - 1
+    if right_edge - rw > cx + 2:
+        rx = right_edge - rw
         rx += canvas.put_text(rx, 0, f"{n_agy} agy", fg=FG_AGY, bg=BG_TOPBAR, bold=True)
         rx += canvas.put_text(rx, 0, " · ", fg=FG_DIM, bg=BG_TOPBAR)
         rx += canvas.put_text(rx, 0, f"{n_claude} claude", fg=FG_CLAUDE, bg=BG_TOPBAR, bold=True)
@@ -608,13 +586,22 @@ def _draw_top_bars(
     else:
         compact_str = f"✻ {n_busy} busy · ● {n_done} completed · ● {n_idle} idle"
         cw = str_width(compact_str)
-        if w - cw - 2 > cx + 1:
-            rx = w - cw - 1
+        mini_str = f"✻{n_busy} · ●{n_done} · ●{n_idle}"
+        mw_s = str_width(mini_str)
+        if right_edge - cw > cx + 1:
+            rx = right_edge - cw
             rx += canvas.put_text(rx, 0, f"✻ {n_busy} busy", fg=FG_BUSY, bg=BG_TOPBAR, bold=True)
             rx += canvas.put_text(rx, 0, " · ", fg=FG_DIM, bg=BG_TOPBAR)
             rx += canvas.put_text(rx, 0, f"● {n_done} completed", fg=FG_COMPLETED, bg=BG_TOPBAR, bold=True)
             rx += canvas.put_text(rx, 0, " · ", fg=FG_DIM, bg=BG_TOPBAR)
             canvas.put_text(rx, 0, f"● {n_idle} idle", fg=FG_IDLE, bg=BG_TOPBAR, bold=True)
+        elif right_edge - mw_s > cx + 1:
+            rx = right_edge - mw_s
+            rx += canvas.put_text(rx, 0, f"✻{n_busy}", fg=FG_BUSY, bg=BG_TOPBAR, bold=True)
+            rx += canvas.put_text(rx, 0, " · ", fg=FG_DIM, bg=BG_TOPBAR)
+            rx += canvas.put_text(rx, 0, f"●{n_done}", fg=FG_COMPLETED, bg=BG_TOPBAR, bold=True)
+            rx += canvas.put_text(rx, 0, " · ", fg=FG_DIM, bg=BG_TOPBAR)
+            canvas.put_text(rx, 0, f"●{n_idle}", fg=FG_IDLE, bg=BG_TOPBAR, bold=True)
 
     # Row 1: Airy action pills (2-col spacing) or active inline search bar
     if vs.input_mode == "search":
@@ -3143,7 +3130,14 @@ def _draw_modal_overlay(canvas: Canvas, vs: ViewState, active_session: SessionRe
         mx = (w - mw) // 2
         my = max(1, (h - mh) // 2)
         canvas.draw_box(mx, my, mw, mh, border_fg=BORDER_SEL, bg=BG_MODAL, bold_border=True)
-        canvas.put_text(mx + 2, my, " ✻ AGS MISSION CONTROL · KEYBOARD & MOUSE ", fg=FG_CORAL, bg=BG_MODAL, bold=True)
+        canvas.put_text(
+            mx + 2,
+            my,
+            f" ✻ AGS v{__version__} MISSION CONTROL · KEYBOARD & MOUSE ",
+            fg=FG_CORAL,
+            bg=BG_MODAL,
+            bold=True,
+        )
         rows = [
             ("Enter / [▶ Term]", "Open live interactive terminal directly inside ags"),
             ("Ctrl+B (in Terminal)", "Return to Session Board (Esc stays 100% inside terminal!)"),
