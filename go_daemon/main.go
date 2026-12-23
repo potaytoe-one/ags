@@ -721,13 +721,6 @@ func (d *daemonServer) handleConn(conn net.Conn) {
 			out, _ := json.Marshal(map[string]any{"ok": true, "auto_approve": en})
 			_, _ = conn.Write(append(out, '\n'))
 
-		case "shutdown":
-			_, _ = conn.Write([]byte("{\"ok\":true}\n"))
-			d.pty.Terminate()
-			d.signalStop()
-			_ = conn.Close()
-			return
-
 		case "detach_kick":
 			var kicked []string
 			var toClose []*rawClient
@@ -901,7 +894,7 @@ func (d *daemonServer) handleConn(conn net.Conn) {
 			d.serveRawClient(rc, reader)
 			return
 
-		case "quit":
+		case "quit", "shutdown":
 			_, _ = conn.Write([]byte("{\"ok\":true}\n"))
 			d.pty.Terminate()
 			d.signalStop()
@@ -1415,7 +1408,7 @@ func parseServeArgs(args []string) (serveConfig, error) {
 
 func main() {
 	if len(os.Args) >= 2 && os.Args[1] == "--version" {
-		fmt.Println("ags-pty-daemon 1.4.0 (go native)")
+		fmt.Println("ags-pty-daemon 1.4.1 (go native)")
 		os.Exit(0)
 	}
 	if len(os.Args) < 2 || os.Args[1] != "serve" {

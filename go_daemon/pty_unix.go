@@ -6,7 +6,9 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -18,8 +20,11 @@ type winsize struct {
 }
 
 type ptyHandle struct {
-	master *os.File
-	cmd    *exec.Cmd
+	master    *os.File
+	cmd       *exec.Cmd
+	doneCh    chan struct{}
+	doneOnce  sync.Once
+	closeOnce sync.Once
 }
 
 func setWinsize(f *os.File, cols, rows int) error {
@@ -71,7 +76,7 @@ func startChildSession(argv []string, dir string, env []string, cols, rows int) 
 		return nil, err
 	}
 	_ = slave.Close()
-	return &ptyHandle{master: master, cmd: cmd}, nil
+	return &ptyHandle{master: master, cmd: cmd, doneCh: make(chan struct{})}, nil
 }
 
 func (h *ptyHandle) Read(p []byte) (int, error) {
@@ -101,15 +106,24 @@ func (h *ptyHandle) PID() int {
 }
 
 func (h *ptyHandle) Wait() error {
+	var err error
 	if h.cmd != nil {
-		return h.cmd.Wait()
+		err = h.cmd.Wait()
 	}
-	return nil
+	if h.doneCh != nil {
+		h.doneOnce.Do(func() {
+			close(h.doneCh)
+		})
+	}
+	return err
 }
 
 func (h *ptyHandle) Terminate() {
 	if h.cmd != nil && h.cmd.Process != nil {
 		pid := h.cmd.Process.Pid
+		if syscall.Kill(-pid, syscall.SIGHUP) != nil {
+			_ = syscall.Kill(pid, syscall.SIGHUP)
+		}
 		if syscall.Kill(-pid, syscall.SIGTERM) != nil {
 			_ = syscall.Kill(pid, syscall.SIGTERM)
 		}
@@ -117,9 +131,27 @@ func (h *ptyHandle) Terminate() {
 }
 
 func (h *ptyHandle) Close() {
-	if h.master != nil {
-		_ = h.master.Close()
-	}
+	h.closeOnce.Do(func() {
+		h.Terminate()
+		if h.master != nil {
+			_ = h.master.Close()
+		}
+		if h.doneCh != nil && h.cmd != nil && h.cmd.Process != nil {
+			select {
+			case <-h.doneCh:
+				return
+			case <-time.After(340 * time.Millisecond):
+				pid := h.cmd.Process.Pid
+				if syscall.Kill(-pid, syscall.SIGKILL) != nil {
+					_ = syscall.Kill(pid, syscall.SIGKILL)
+				}
+				select {
+				case <-h.doneCh:
+				case <-time.After(160 * time.Millisecond):
+				}
+			}
+		}
+	})
 }
 
 func isProcessAlive(pid int) bool {

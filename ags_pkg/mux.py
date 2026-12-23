@@ -871,33 +871,109 @@ def get_superseded_wrappers() -> dict[str, tuple[str, str]]:
     return dict(_SUPERSEDED_WRAPPERS)
 
 
-def _scan_ps_table() -> tuple[dict[int, str], dict[int, str]]:
-    """Return (pid_to_tty, pid_to_command) for all running user processes in ~5ms."""
+def _terminate_pid_reliable(pid: int, grace_sec: float = 0.34) -> bool:
+    """Terminate `pid` cleanly (`SIGHUP` + `SIGTERM`), escalating to `SIGKILL` if still alive after `grace_sec`."""
+    if pid <= 1 or pid == os.getpid():
+        return False
+    if not _pid_alive(pid):
+        return False
+    if IS_WINDOWS:
+        terminate_process_tree(pid)
+        return True
+    use_pg = False
+    try:
+        use_pg = hasattr(os, "getpgid") and os.getpgid(pid) == pid
+    except OSError:
+        use_pg = False
+    for sig in (getattr(signal, "SIGHUP", signal.SIGTERM), signal.SIGTERM):
+        try:
+            if use_pg:
+                os.killpg(pid, sig)
+            else:
+                os.kill(pid, sig)
+        except OSError:
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+    deadline = time.monotonic() + max(0.08, grace_sec)
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.025)
+    if hasattr(signal, "SIGKILL") and _pid_alive(pid):
+        try:
+            if use_pg:
+                os.killpg(pid, signal.SIGKILL)
+            else:
+                os.kill(pid, signal.SIGKILL)
+        except OSError:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        k_deadline = time.monotonic() + 0.16
+        while time.monotonic() < k_deadline and _pid_alive(pid):
+            time.sleep(0.02)
+    return True
+
+
+def _scan_ps_table() -> tuple[dict[int, str], dict[int, str], set[int]]:
+    """Return `(pid_to_tty, pid_to_command, headless_orphan_pids)` for all running user processes in ~5ms."""
     pid_to_tty: dict[int, str] = {}
     pid_to_cmd: dict[int, str] = {}
+    headless_orphan_pids: set[int] = set()
     if IS_WINDOWS:
         # On Windows, `ags_tabs/*.json` & `.claude/sessions/*.json` check Win32 `OpenProcess` directly in <10µs
-        return pid_to_tty, pid_to_cmd
+        return pid_to_tty, pid_to_cmd, headless_orphan_pids
     ps_bin = "/bin/ps" if os.path.isfile("/bin/ps") else (shutil.which("ps") or "ps")
+    rows_ps: list[tuple[int, int, str, str, str]] = []
+    tty_has_live_host: set[str] = set()
     try:
         proc = subprocess.run(
-            [ps_bin, "-eo", "pid=,tty=,command="],
+            [ps_bin, "-eo", "pid=,ppid=,stat=,tty=,command="],
             capture_output=True,
             text=True,
             timeout=1.5,
             check=False,
         )
         for ln in (proc.stdout or "").splitlines():
-            parts = ln.strip().split(None, 2)
-            if len(parts) >= 2 and parts[0].isdigit():
+            parts = ln.strip().split(None, 4)
+            if len(parts) >= 4 and parts[0].isdigit() and parts[1].isdigit():
                 pid = int(parts[0])
-                tty_raw = parts[1]
+                ppid = int(parts[1])
+                stat_v = parts[2]
+                tty_raw = parts[3]
+                cmd_v = parts[4] if len(parts) > 4 else ""
+                tty_norm = ""
                 if tty_raw and tty_raw not in ("??", "?"):
-                    pid_to_tty[pid] = tty_raw if tty_raw.startswith("/dev/") else f"/dev/{tty_raw}"
-                pid_to_cmd[pid] = parts[2] if len(parts) > 2 else ""
+                    tty_norm = tty_raw if tty_raw.startswith("/dev/") else f"/dev/{tty_raw}"
+                    pid_to_tty[pid] = tty_norm
+                    if re.search(r"(?:^|/|-)(?:zsh|bash|fish|sh|login|sshd|tmux)\b", cmd_v):
+                        tty_has_live_host.add(tty_norm)
+                pid_to_cmd[pid] = cmd_v
+                rows_ps.append((pid, ppid, stat_v, tty_norm, cmd_v))
     except (OSError, subprocess.SubprocessError):
-        pass
-    return pid_to_tty, pid_to_cmd
+        return pid_to_tty, pid_to_cmd, headless_orphan_pids
+
+    all_tty_pids = {r[0] for r in rows_ps if r[3]}
+    for _pid, ppid, _st, tty_norm, _cmd in rows_ps:
+        if tty_norm and ppid > 1 and ppid not in all_tty_pids:
+            tty_has_live_host.add(tty_norm)
+
+    agent_re = re.compile(r"(?:^|/|\s)(?:agy(?:\.[0-9a-zA-Z._-]+)?|claude|codex|pi)(?:\s|$)")
+    for pid, ppid, stat_v, tty_norm, cmd_v in rows_ps:
+        if (
+            ppid == 1
+            and stat_v.startswith("Ss")
+            and (tty_norm.startswith("/dev/ttys") or tty_norm.startswith("/dev/pts/"))
+            and tty_norm not in tty_has_live_host
+            and "pty_daemon" not in cmd_v
+            and "tab_host" not in cmd_v
+            and agent_re.search(cmd_v)
+        ):
+            headless_orphan_pids.add(pid)
+    return pid_to_tty, pid_to_cmd, headless_orphan_pids
 
 
 def list_live_sessions(force: bool = False) -> dict[str, LiveMuxSession]:
@@ -908,7 +984,7 @@ def list_live_sessions(force: bool = False) -> dict[str, LiveMuxSession]:
         return dict(_LIVE_CACHE_MAP)
 
     live: dict[str, LiveMuxSession] = {}
-    pid_to_tty, pid_to_cmd = _scan_ps_table()
+    pid_to_tty, pid_to_cmd, headless_orphan_pids = _scan_ps_table()
 
     # 1. Check ags-managed Terminal tabs (`~/.gemini/antigravity-cli/ags_tabs/*.json`)
     global _SUPERSEDED_WRAPPERS
@@ -1042,6 +1118,28 @@ def list_live_sessions(force: bool = False) -> dict[str, LiveMuxSession]:
         if key and key != short_id and not key.startswith("new") and key not in live:
             live[key] = entry_live
 
+    # Reap any unreachable headless `PPID=1` masterless-PTY orphans not tracked by `ags_tabs` so they never
+    # masquerade as ghost external windows or hold `presence/<cid>.lock` when a conversation reopens!
+    tracked_tab_pids: set[int] = set()
+    for _fs, md_t, _el in raw_tab_entries:
+        for pk in ("pid", "child_pid"):
+            pv = int(md_t.get(pk) or 0)
+            if pv > 1:
+                tracked_tab_pids.add(pv)
+    default_tabs_dir = Path(os.path.expanduser("~/.gemini/antigravity-cli/ags_tabs"))
+    is_primary_tabs_dir = True
+    try:
+        is_primary_tabs_dir = os.path.realpath(str(TABS_DIR)) == os.path.realpath(str(default_tabs_dir))
+    except OSError:
+        is_primary_tabs_dir = True
+    dead_orphan_pids = {p for p in headless_orphan_pids if p not in tracked_tab_pids}
+    if dead_orphan_pids:
+        for opid in list(dead_orphan_pids):
+            pid_to_cmd.pop(opid, None)
+            pid_to_tty.pop(opid, None)
+            if is_primary_tabs_dir:
+                _terminate_pid_reliable(opid, grace_sec=0.22)
+
     # 2. Fast `/proc` (Linux <1ms) or `lsof -c agy` (macOS ~22ms) scan -> maps EVERY open `agy` process
     #    to its exact active conversation_id AND its exact TTY!
     global _LAST_AGY_LOCK_MAP
@@ -1122,6 +1220,8 @@ def list_live_sessions(force: bool = False) -> dict[str, LiveMuxSession]:
                         if ln.startswith("p") and ln[1:].isdigit():
                             cur_pid = int(ln[1:])
                         elif ln.startswith("n") and "/presence/" in ln and ln.endswith(".lock") and cur_pid > 0:
+                            if cur_pid in dead_orphan_pids:
+                                continue
                             cid = os.path.basename(ln[1:].strip())[:-5]
                             if len(cid) >= 8 and cid[:8] not in superseded_short_ids:
                                 agy_pids_with_lock.add(cur_pid)
@@ -2709,21 +2809,13 @@ def kill_session(
                     if ok:
                         killed_any = True
                         backends.append("tab")
+                        time.sleep(0.08)
                 for pid in (child_pid, host_pid):
                     if _pid_alive(pid):
-                        if IS_WINDOWS:
-                            terminate_process_tree(pid)
+                        if _terminate_pid_reliable(pid, grace_sec=0.34):
                             killed_any = True
                             if "tab" not in backends:
                                 backends.append("tab")
-                        else:
-                            try:
-                                os.kill(pid, signal.SIGTERM)
-                                killed_any = True
-                                if "tab" not in backends:
-                                    backends.append("tab")
-                            except OSError:
-                                pass
         except (OSError, ValueError):
             pass
 
@@ -2758,13 +2850,10 @@ def kill_session(
     my_tty = _current_tty()
     if live_sess and live_sess.pid > 1 and live_sess.pid != os.getpid():
         if not (my_tty and live_sess.tty and live_sess.tty == my_tty):
-            try:
-                os.kill(live_sess.pid, signal.SIGTERM)
+            if _terminate_pid_reliable(live_sess.pid, grace_sec=0.34):
                 killed_any = True
                 if live_sess.backend not in backends:
                     backends.append(live_sess.backend)
-            except OSError:
-                pass
             if sys.platform == "darwin" and live_sess.tty and live_sess.tty.startswith("/dev/tty"):
                 close_script = """
                 on run argv
@@ -2917,15 +3006,13 @@ def relaunch_embedded_session_auto_mode(
     if sock_p.exists():
         cli = EmbeddedPtyClient()
         if cli.ensure_connected(str(sock_p)):
-            cli._rpc({"action": "shutdown"})
+            cli._rpc({"action": "quit"})
             cli.close()
+        time.sleep(0.08)
 
-    for pv in (old_pid, old_child):
+    for pv in (old_child, old_pid):
         if pv > 1 and _pid_alive(pv):
-            try:
-                os.kill(pv, signal.SIGTERM)
-            except OSError:
-                pass
+            _terminate_pid_reliable(pv, grace_sec=0.34)
 
     deadline = time.monotonic() + 1.1
     while time.monotonic() < deadline:

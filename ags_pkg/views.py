@@ -324,7 +324,7 @@ def _draw_top_border_header(
 
     if show_pin_chip and card_idx is not None:
         if s.pinned_slot >= 0:
-            pin_lbl = f" ◈ #{s.pinned_slot + 1} "
+            pin_lbl = " ◈ PINNED (^P) "
             pin_fg = FG_GOLD
             pin_bg = BG_PILL_BUSY
         else:
@@ -619,11 +619,7 @@ def _draw_top_bars(
         zoom_lbl = " ⊟ RAILS (^E) " if vs.stage_zoom else " ↗ FULL ZOOM (^E) "
         pos_lbl = f"{vs.selected_idx + 1}/{max(1, len(sessions))}"
         is_cur_pinned = bool(cur_sel and cur_sel.pinned_slot >= 0)
-        pin_top_lbl = (
-            f" ◈ #{cur_sel.pinned_slot + 1} (^P) "
-            if (is_cur_pinned and cur_sel is not None)
-            else " ◈ PIN (^P) "
-        )
+        pin_top_lbl = " ◈ PINNED (^P) " if is_cur_pinned else " ◈ PIN (^P) "
         is_cur_auto = bool(
             cur_sel
             and (
@@ -839,6 +835,18 @@ def _draw_bento_card(
             bg=BG_PILL_AGY if is_emb_pty else BG_PILL_RESUME,
             bold=True,
             action=host_act,
+            payload=idx,
+        )
+    if s.pinned_slot >= 0 and not dim and sx + 8 < right_lim_hy:
+        sx += 1
+        sx += canvas.draw_pill(
+            sx,
+            hy,
+            " ◈ PIN ",
+            fg=FG_GOLD,
+            bg=BG_PILL_BUSY,
+            bold=True,
+            action="card_toggle_pin",
             payload=idx,
         )
     if s.auto_approve and not dim and sx + 9 < right_lim_hy:
@@ -1625,7 +1633,7 @@ def _draw_minimized_stage_tile(
         tx += canvas.put_text(tx, y, "·", fg=FG_DIM, bg=bg)
         tx += canvas.put_text(tx, y, f"{short_l} ", fg=g_fg, bg=bg, bold=True)
     auto_chip = "⚡" if s.auto_approve else ""
-    pin_tag = f"◈#{s.pinned_slot + 1} " if s.pinned_slot >= 0 else ""
+    pin_tag = "◈ " if s.pinned_slot >= 0 else ""
     r_short = f" {auto_chip}{pin_tag}{age_s} " if (auto_chip or pin_tag or age_s) else f" {s.repo_tag} "
     rw_s = str_width(r_short)
     if x + w - 1 - rw_s > tx:

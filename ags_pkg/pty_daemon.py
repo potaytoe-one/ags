@@ -1015,18 +1015,24 @@ def run_daemon(
 
     keep_running = True
 
-    def _on_term(_sig, _frm) -> None:
-        nonlocal keep_running
-        keep_running = False
+    def _signal_child_group(sig_num: int) -> None:
         try:
-            os.killpg(child_pid, signal.SIGTERM)
+            os.killpg(child_pid, sig_num)
         except OSError:
             try:
-                os.kill(child_pid, signal.SIGTERM)
+                os.kill(child_pid, sig_num)
             except OSError:
                 pass
 
+    def _on_term(_sig, _frm) -> None:
+        nonlocal keep_running
+        keep_running = False
+        if hasattr(signal, "SIGHUP"):
+            _signal_child_group(signal.SIGHUP)
+        _signal_child_group(signal.SIGTERM)
+
     signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGINT, _on_term)
 
     try:
         while keep_running:
@@ -1387,18 +1393,6 @@ def run_daemon(
                             (json.dumps({"ok": True, "auto_approve": auto_approve_enabled}) + "\n").encode("utf-8"),
                         )
 
-                    elif act == "shutdown":
-                        _sock_sendall(conn.sock, b'{"ok":true}\n')
-                        keep_running = False
-                        try:
-                            os.killpg(child_pid, signal.SIGTERM)
-                        except OSError:
-                            try:
-                                os.kill(child_pid, signal.SIGTERM)
-                            except OSError:
-                                pass
-                        break
-
                     elif act == "detach_kick":
                         kicked_ttys: list[str] = []
                         for r_fd, r_c in list(conns.items()):
@@ -1492,16 +1486,12 @@ def run_daemon(
                         conn.sock.setblocking(False)
                         break
 
-                    elif act == "quit":
+                    elif act in ("quit", "shutdown"):
                         keep_running = False
                         _sock_sendall(conn.sock, b'{"ok":true}\n')
-                        try:
-                            os.killpg(child_pid, signal.SIGTERM)
-                        except OSError:
-                            try:
-                                os.kill(child_pid, signal.SIGTERM)
-                            except OSError:
-                                pass
+                        if hasattr(signal, "SIGHUP"):
+                            _signal_child_group(signal.SIGHUP)
+                        _signal_child_group(signal.SIGTERM)
                         break
                     else:
                         _sock_sendall(conn.sock, b'{"ok":false,"error":"unknown action"}\n')
@@ -1524,6 +1514,39 @@ def run_daemon(
             os.close(master_fd)
         except OSError:
             pass
+        # Guarantee child process group exits cleanly and releases presence/*.lock before removing .sock/.json
+        child_reaped = False
+        try:
+            wpid_f, _ = os.waitpid(child_pid, os.WNOHANG)
+            child_reaped = (wpid_f == child_pid)
+        except ChildProcessError:
+            child_reaped = True
+        if not child_reaped:
+            if hasattr(signal, "SIGHUP"):
+                _signal_child_group(signal.SIGHUP)
+            _signal_child_group(signal.SIGTERM)
+            reap_deadline = time.monotonic() + 0.34
+            while time.monotonic() < reap_deadline:
+                try:
+                    wpid_f, _ = os.waitpid(child_pid, os.WNOHANG)
+                    if wpid_f == child_pid:
+                        child_reaped = True
+                        break
+                except ChildProcessError:
+                    child_reaped = True
+                    break
+                time.sleep(0.025)
+            if not child_reaped and hasattr(signal, "SIGKILL"):
+                _signal_child_group(signal.SIGKILL)
+                kill_deadline = time.monotonic() + 0.16
+                while time.monotonic() < kill_deadline:
+                    try:
+                        wpid_f, _ = os.waitpid(child_pid, os.WNOHANG)
+                        if wpid_f == child_pid:
+                            break
+                    except ChildProcessError:
+                        break
+                    time.sleep(0.02)
         for p in (sock_path, meta_path, alias_sock_path, alias_meta_path):
             if p is not None:
                 try:
@@ -3070,6 +3093,141 @@ def set_daemon_auto_approve(sock_path: str, enabled: bool) -> bool:
     return bool(res and res.get("ok"))
 
 
+def reap_headless_orphan_processes(target_cid: str = "") -> list[int]:
+    """Reap orphaned `PPID=1` masterless slave-PTY agent children left behind if a past daemon crashed or was `SIGKILL`ed.
+
+    Safety invariants (never touches real user terminal windows or active `ags` tabs):
+    - Requires `ppid == 1` AND `stat` starting with `Ss` (PTY session leader whose master creator process died).
+    - Excludes every `pid` and `child_pid` registered in `TABS_DIR/*.json` (and `~/.gemini/antigravity-cli/ags_tabs/*.json`).
+    - Requires the slave TTY (`/dev/ttys*` or `/dev/pts/*`) to have NO shell/login/parented process sharing that TTY.
+    - When `target_cid` is given, only reaps orphans matching `target_cid` in argv or holding `presence/<target_cid>.lock`.
+    """
+    if IS_WINDOWS:
+        return []
+    protected_pids: set[int] = {os.getpid()}
+    default_tabs = Path(os.path.expanduser("~/.gemini/antigravity-cli/ags_tabs"))
+    scan_dirs = [TABS_DIR]
+    if default_tabs != TABS_DIR:
+        scan_dirs.append(default_tabs)
+    for tdir in scan_dirs:
+        if not tdir.is_dir():
+            continue
+        try:
+            for ent in os.scandir(tdir):
+                if not ent.name.endswith(".json"):
+                    continue
+                try:
+                    md = json.loads(Path(ent.path).read_text(encoding="utf-8"))
+                    p_h = int(md.get("pid") or 0)
+                    p_c = int(md.get("child_pid") or 0)
+                    if (p_h > 1 and is_pid_alive(p_h)) or (p_c > 1 and is_pid_alive(p_c)):
+                        if p_h > 1:
+                            protected_pids.add(p_h)
+                        if p_c > 1:
+                            protected_pids.add(p_c)
+                except (OSError, ValueError, TypeError):
+                    continue
+        except OSError:
+            continue
+
+    ps_bin = "/bin/ps" if os.path.isfile("/bin/ps") else (shutil.which("ps") or "ps")
+    rows_ps: list[tuple[int, int, str, str, str]] = []
+    tty_has_live_host: set[str] = set()
+    try:
+        proc = subprocess.run(
+            [ps_bin, "-eo", "pid=,ppid=,stat=,tty=,command="],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        for ln in (proc.stdout or "").splitlines():
+            parts = ln.strip().split(None, 4)
+            if len(parts) < 5 or not parts[0].isdigit() or not parts[1].isdigit():
+                continue
+            pid_v = int(parts[0])
+            ppid_v = int(parts[1])
+            stat_v = parts[2]
+            tty_raw = parts[3]
+            cmd_v = parts[4]
+            if not tty_raw or tty_raw in ("??", "?"):
+                continue
+            tty_norm = tty_raw if tty_raw.startswith("/dev/") else f"/dev/{tty_raw}"
+            rows_ps.append((pid_v, ppid_v, stat_v, tty_norm, cmd_v))
+            if re.search(r"(?:^|/|-)(?:zsh|bash|fish|sh|login|sshd|tmux)\b", cmd_v):
+                tty_has_live_host.add(tty_norm)
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+    pid_set = {r[0] for r in rows_ps}
+    for pid_v, ppid_v, _st, tty_norm, _cm in rows_ps:
+        if ppid_v > 1 and ppid_v not in pid_set:
+            # Parent is a live daemon/terminal emulator without a controlling TTY (e.g. `ags-pty-daemon` on `??`)
+            tty_has_live_host.add(tty_norm)
+
+    agent_re = re.compile(r"(?:^|/|\s)(?:agy(?:\.[0-9a-zA-Z._-]+)?|claude|codex|pi)(?:\s|$)")
+    candidates: list[int] = []
+    short_t = short_session_key(target_cid) if target_cid else ""
+    for pid_v, ppid_v, stat_v, tty_norm, cmd_v in rows_ps:
+        if pid_v in protected_pids or ppid_v != 1:
+            continue
+        if not stat_v.startswith("Ss"):
+            continue
+        if not (tty_norm.startswith("/dev/ttys") or tty_norm.startswith("/dev/pts/")):
+            continue
+        if tty_norm in tty_has_live_host:
+            continue
+        if "pty_daemon" in cmd_v or "tab_host" in cmd_v or not agent_re.search(cmd_v):
+            continue
+        if target_cid:
+            matched = (target_cid in cmd_v) or (len(short_t) >= 8 and short_t in cmd_v)
+            if not matched:
+                for p_open in _list_open_files_for_pid(pid_v, include_pgrp=False):
+                    if p_open.endswith(f"/{target_cid}.lock") or (len(short_t) >= 8 and f"/{short_t}" in p_open and p_open.endswith(".lock")):
+                        matched = True
+                        break
+            if not matched:
+                continue
+        candidates.append(pid_v)
+
+    if not candidates:
+        return []
+
+    for cpid in candidates:
+        for sig in (getattr(signal, "SIGHUP", signal.SIGTERM), signal.SIGTERM):
+            try:
+                os.killpg(cpid, sig)
+            except OSError:
+                try:
+                    os.kill(cpid, sig)
+                except OSError:
+                    pass
+
+    deadline = time.monotonic() + 0.30
+    while time.monotonic() < deadline:
+        if not any(is_pid_alive(cpid) for cpid in candidates):
+            break
+        time.sleep(0.025)
+
+    if hasattr(signal, "SIGKILL"):
+        for cpid in candidates:
+            if is_pid_alive(cpid):
+                try:
+                    os.killpg(cpid, signal.SIGKILL)
+                except OSError:
+                    try:
+                        os.kill(cpid, signal.SIGKILL)
+                    except OSError:
+                        pass
+        k_deadline = time.monotonic() + 0.16
+        while time.monotonic() < k_deadline:
+            if not any(is_pid_alive(cpid) for cpid in candidates):
+                break
+            time.sleep(0.02)
+
+    return candidates
+
+
 def spawn_pty_daemon(
     conversation_id: str | None,
     title: str,
@@ -3120,6 +3278,11 @@ def spawn_pty_daemon(
                         return True, ex_sock, short_key
             except (OSError, ValueError):
                 pass
+
+    if conversation_id and not fork_session and not auto_slash:
+        reaped_orphans = reap_headless_orphan_processes(target_cid=conversation_id)
+        if reaped_orphans:
+            time.sleep(0.04)
 
     if provider == "claude":
         bin_path = DEFAULT_CLAUDE_BIN

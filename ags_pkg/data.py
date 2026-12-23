@@ -3465,8 +3465,8 @@ def load_sessions(
                 subagent_headline=sub_hl_a,
             )
         )
-        if len(sessions) >= limit:
-            break
+        if len(sessions) >= limit and cid not in must_ids:
+            continue
 
     # Merge recent Claude Code (`~/.claude/projects/*/*.jsonl`), OpenAI Codex (`~/.codex/sessions/...`), & Pi (`~/.pi/agent/sessions/...`) sessions!
     # Isolate each provider loader so a malformed transcript in one harness can NEVER crash `ags` startup!
@@ -3802,31 +3802,24 @@ def compute_session_state(s: SessionRecord, st: AgsState, now_ts: float | None =
 
 
 def session_sort_activity_ts(s: SessionRecord) -> float:
-    """Return settled 'last active / engaged with' timestamp for smooth recency sorting.
-
-    While a background session is actively streaming mid-turn (`is_thinking` / `sending_prompt`),
-    anchors to turn-start / user-engagement timestamp so two concurrently busy chats never swap
-    positions every 0.5s; once the turn completes, settles immediately to `max(last_engaged_ts, last_modified_ts)`.
-    """
+    """Return pure 'last engaged with' timestamp for straightforward, non-hopping recency ordering."""
     eng = float(s.last_engaged_ts or 0.0)
-    mod = float(s.last_modified_ts or 0.0)
-    if s.is_thinking or s.sending_prompt:
-        turn_start = max(0.0, mod - max(0.0, float(s.active_turn_elapsed or 0.0)))
-        return max(eng, turn_start)
-    return max(eng, mod)
+    if eng > 0:
+        return eng
+    return float(s.last_modified_ts or 0.0)
 
 
-def _apply_manual_order_to_unpinned(
-    unpinned: list[SessionRecord], manual_order: list[str] | None
+def _apply_manual_order_to_sessions(
+    items: list[SessionRecord], manual_order: list[str] | None
 ) -> list[SessionRecord]:
-    """Honor explicit user session reordering while letting brand-new sessions appear at the top."""
-    if not manual_order or len(unpinned) < 2:
-        return unpinned
+    """Honor explicit user session nudges (`↑/↓`) while letting newly engaged/created sessions appear at the top."""
+    if not manual_order or len(items) < 2:
+        return items
     rank_map = {cid: idx for idx, cid in enumerate(manual_order)}
-    known = [s for s in unpinned if s.conversation_id in rank_map]
+    known = [s for s in items if s.conversation_id in rank_map]
     if len(known) < 2:
-        return unpinned
-    fresh = [s for s in unpinned if s.conversation_id not in rank_map]
+        return items
+    fresh = [s for s in items if s.conversation_id not in rank_map]
     known.sort(key=lambda s: rank_map[s.conversation_id])
     return fresh + known
 
@@ -3837,26 +3830,33 @@ def arrange_stage_queue_sessions(
     known_live_cids: set[str] | None = None,
     manual_order: list[str] | None = None,
 ) -> list[SessionRecord]:
-    """Order Highlight View's Left Queue by pinned/manual order + last active/engaged (below `★ TOP` if starred)."""
+    """Order Highlight View's Left Queue strictly by pure last-engaged timestamp (below `★ TOP` if starred).
+
+    Pinned chats (`s.pinned_slot >= 0`) are always kept in the active Left Rail tier (never hidden when closed
+    and never auto-archived after 72h) while sorting seamlessly alongside live chats by pure last engagement.
+    """
     if not sessions:
         return []
     known_set = known_live_cids or set()
-    pinned_in_stage = sorted(
-        [s for s in sessions if s.pinned_slot >= 0],
-        key=lambda s: (s.pinned_slot, s.conversation_id),
-    )
-    unpinned_in_stage = sorted(
-        [s for s in sessions if s.pinned_slot < 0],
+    sorted_queue = sorted(
+        sessions,
         key=lambda s: (
-            1 if (s.is_live or s.sending_prompt or s.is_thinking or s.conversation_id in known_set) else 0,
+            1
+            if (
+                s.is_live
+                or s.sending_prompt
+                or s.is_thinking
+                or s.pinned_slot >= 0
+                or s.conversation_id in known_set
+            )
+            else 0,
             session_sort_activity_ts(s),
             float(s.first_created_ts or 0.0),
             s.conversation_id,
         ),
         reverse=True,
     )
-    unpinned_in_stage = _apply_manual_order_to_unpinned(unpinned_in_stage, manual_order)
-    sorted_queue = pinned_in_stage + unpinned_in_stage
+    sorted_queue = _apply_manual_order_to_sessions(sorted_queue, manual_order)
     if anchor_cid and len(sorted_queue) >= 2:
         anc_short = short_session_key(anchor_cid)
         anc_idx = next(
@@ -3878,35 +3878,29 @@ def arrange_sessions_with_pins(
     pinned_slots: dict[str, int],
     manual_order: list[str] | None = None,
 ) -> list[SessionRecord]:
-    """Place pinned sessions sequentially in fixed slots Pin #1..#M on the Overview Board; sort unpinned by manual_order / last active."""
+    """Sort sessions by pure last-engaged order while tagging pinned chats (`s.pinned_slot >= 0`).
+
+    Pinning has two focused jobs:
+      1. Stop 72-hour auto-archival (`compute_archive_status`).
+      2. Always keep pinned sessions displayed in the Left Rail / active view even when closed.
+    """
     if not sessions:
         return []
+    norm_pins = normalize_pinned_order(pinned_slots) if pinned_slots else {}
+    for s in sessions:
+        s.pinned_slot = int(norm_pins[s.conversation_id]) if s.conversation_id in norm_pins else -1
+
     dynamic_sorted = sorted(
         sessions,
         key=lambda s: (
-            1 if s.is_live else 0,
+            1 if (s.is_live or s.sending_prompt or s.is_thinking or s.pinned_slot >= 0) else 0,
             session_sort_activity_ts(s),
             float(s.first_created_ts or 0.0),
             s.conversation_id,
         ),
         reverse=True,
     )
-    if not pinned_slots:
-        for s in dynamic_sorted:
-            s.pinned_slot = -1
-        return _apply_manual_order_to_unpinned(dynamic_sorted, manual_order)
-
-    pinned_list = [s for s in dynamic_sorted if s.conversation_id in pinned_slots]
-    unpinned_list = [s for s in dynamic_sorted if s.conversation_id not in pinned_slots]
-
-    pinned_list.sort(key=lambda s: (int(pinned_slots[s.conversation_id]), s.conversation_id))
-    for seq_idx, s in enumerate(pinned_list):
-        s.pinned_slot = seq_idx
-    for s in unpinned_list:
-        s.pinned_slot = -1
-
-    unpinned_list = _apply_manual_order_to_unpinned(unpinned_list, manual_order)
-    return pinned_list + unpinned_list
+    return _apply_manual_order_to_sessions(dynamic_sorted, manual_order)
 
 
 def build_agy_fork_seed(

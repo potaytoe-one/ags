@@ -1166,12 +1166,20 @@ def run_tui(initial_view: str = "grid") -> int:
         state.disabled.discard(cid)
         target.last_engaged_ts = max(target.last_engaged_ts, now_e)
         target.is_archived, target.archive_reason = compute_archive_status(target, state, now_ts=now_e)
+        if state.manual_order:
+            state.manual_order = [cid] + [x for x in state.manual_order if x != cid]
+            vs.manual_order = list(state.manual_order)
+        is_top_anchor = bool(
+            vs.anchor_cid
+            and (cid == vs.anchor_cid or short_session_key(cid) == short_session_key(vs.anchor_cid))
+        )
         if vs.view_mode == "stage" and (
             cid == stage_visit_cid or short_session_key(cid) == short_session_key(stage_visit_cid)
         ):
             stage_visit_engaged = True
             stage_opened_was_completed = False
-            vs.side_scroll = 0
+            if not is_top_anchor:
+                vs.side_scroll = 0
         if vs.engaged_mru is None:
             vs.engaged_mru = [cid]
         elif not vs.engaged_mru or vs.engaged_mru[0] != cid:
@@ -1231,30 +1239,23 @@ def run_tui(initial_view: str = "grid") -> int:
         cid = target.conversation_id
         state.pinned_slots = normalize_pinned_order(state.pinned_slots)
         if cid in state.pinned_slots:
-            old_disp = (target.pinned_slot + 1) if target.pinned_slot >= 0 else (state.pinned_slots[cid] + 1)
             state.pinned_slots.pop(cid, None)
             state.pinned_slots = normalize_pinned_order(state.pinned_slots)
             target.pinned_slot = -1
             is_now_arch, arch_why = compute_archive_status(target, state)
-            if vs.view_mode == "stage" and vs.stage_fixed_cids is not None:
+            if vs.view_mode == "stage" and vs.stage_fixed_cids is not None and is_now_arch:
                 vs.stage_fixed_cids = [x for x in vs.stage_fixed_cids if x != cid]
-                if not is_now_arch:
-                    first_unp = next(
-                        (i for i, ck in enumerate(vs.stage_fixed_cids) if ck not in state.pinned_slots),
-                        len(vs.stage_fixed_cids),
-                    )
-                    vs.stage_fixed_cids.insert(first_unp, cid)
             state.save()
             refresh_all(reload_transcripts=False, keep_cid=None if (is_now_arch and vs.view_mode != "stage") else cid)
             if is_now_arch:
                 why_lbl = "inactive >72h" if arch_why == "72h" else "previously archived"
                 set_toast(
-                    f"○ Unpinned '{target.title}' (Pin #{old_disp}) → moved to Archive ({why_lbl}; press 'z' to view)",
+                    f"○ Unpinned '{target.title}' → moved to Archive ({why_lbl}; press 'z' to view)",
                     "warn",
                     4.0,
                 )
             else:
-                set_toast(f"○ Unpinned '{target.title}' (was Pin #{old_disp}; remaining pins renumbered)", "warn", 3.2)
+                set_toast(f"○ Unpinned '{target.title}'", "warn", 2.8)
         else:
             state.archived.discard(cid)
             state.disabled.discard(cid)
@@ -1263,15 +1264,14 @@ def run_tui(initial_view: str = "grid") -> int:
             ]
             new_order = existing_ordered + [cid]
             state.pinned_slots = {k: i for i, k in enumerate(new_order)}
-            new_pin_num = len(existing_ordered) + 1
-            target.pinned_slot = new_pin_num - 1
+            target.pinned_slot = len(existing_ordered)
             if vs.view_mode == "stage" and vs.stage_fixed_cids is not None and cid not in vs.stage_fixed_cids:
                 vs.stage_fixed_cids.append(cid)
             state.save()
             if vs.show_archive:
                 vs.show_archive = False
             refresh_all(reload_transcripts=False, keep_cid=cid)
-            set_toast(f"◈ Pinned '{target.title}' as Pin #{new_pin_num} (protected from 72h auto-archive!)", "ok", 3.4)
+            set_toast(f"◈ Pinned '{target.title}' (always shown on Left Rail & protected from 72h auto-archive)", "ok", 3.4)
 
     def do_toggle_anchor(target: SessionRecord) -> None:
         """Star / unstar `target` as the dedicated Top-Left `★ TOP` quick-access slot in Highlight View."""
@@ -1303,31 +1303,23 @@ def run_tui(initial_view: str = "grid") -> int:
             return
         a_s = visible[cur_i]
         b_s = visible[nxt_i]
-        a_pin = a_s.conversation_id in state.pinned_slots
-        b_pin = b_s.conversation_id in state.pinned_slots
+        if vs.view_mode == "stage" and vs.anchor_cid:
+            anc_k = short_session_key(vs.anchor_cid)
+            if (
+                a_s.conversation_id == vs.anchor_cid
+                or a_s.short_id == anc_k
+                or b_s.conversation_id == vs.anchor_cid
+                or b_s.short_id == anc_k
+            ):
+                set_toast("★ TOP slot stays anchored at [1] — press 'S' on Board to unstar", "warn", 2.6)
+                return
 
-        if a_pin and b_pin:
-            # Swap pin slots directly (#k <-> #k+-1)
-            ordered_pins = [k for k, _ in sorted(state.pinned_slots.items(), key=lambda kv: int(kv[1]))]
-            if a_s.conversation_id in ordered_pins and b_s.conversation_id in ordered_pins:
-                ia = ordered_pins.index(a_s.conversation_id)
-                ib = ordered_pins.index(b_s.conversation_id)
-                ordered_pins[ia], ordered_pins[ib] = ordered_pins[ib], ordered_pins[ia]
-                state.pinned_slots = {k: idx for idx, k in enumerate(ordered_pins)}
-        elif a_pin != b_pin:
-            set_toast("Pinned chats stay above unpinned chats — press ^P / 'f' to pin/unpin first", "warn", 2.8)
-            return
-        else:
-            unpinned_cids = [s.conversation_id for s in visible if s.conversation_id not in state.pinned_slots]
-            if a_s.conversation_id in unpinned_cids and b_s.conversation_id in unpinned_cids:
-                ia = unpinned_cids.index(a_s.conversation_id)
-                ib = unpinned_cids.index(b_s.conversation_id)
-                unpinned_cids[ia], unpinned_cids[ib] = unpinned_cids[ib], unpinned_cids[ia]
-                # Preserve any off-screen manual_order tail entries too
-                seen_u = set(unpinned_cids)
-                tail_u = [x for x in state.manual_order if x not in seen_u]
-                state.manual_order = unpinned_cids + tail_u
-                vs.manual_order = list(state.manual_order)
+        ordered_cids = [s.conversation_id for s in visible]
+        ordered_cids[cur_i], ordered_cids[nxt_i] = ordered_cids[nxt_i], ordered_cids[cur_i]
+        seen_u = set(ordered_cids)
+        tail_u = [x for x in state.manual_order if x not in seen_u]
+        state.manual_order = ordered_cids + tail_u
+        vs.manual_order = list(state.manual_order)
 
         state.save()
         refresh_all(reload_transcripts=False, keep_cid=a_s.conversation_id)
