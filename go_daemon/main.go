@@ -1422,7 +1422,7 @@ func parseServeArgs(args []string) (serveConfig, error) {
 
 func main() {
 	if len(os.Args) >= 2 && os.Args[1] == "--version" {
-		fmt.Println("ags-pty-daemon 1.4.2 (go native)")
+		fmt.Println("ags-pty-daemon 1.4.3 (go native)")
 		os.Exit(0)
 	}
 	if len(os.Args) < 2 || os.Args[1] != "serve" {

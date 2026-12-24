@@ -2073,6 +2073,11 @@ class EmbeddedPtyClient:
     ) -> int:
         """Seed or refresh pre-session disk transcript history into the native Go daemon's scrollback ring."""
         cur_sb_len = int(res.get("sb_len") or 0)
+        cur_off = int(res.get("off") or 0)
+        if not force and cur_off > 0 and cur_sb_len > 0:
+            # Never replace scrollback or use scrolled-up viewport rows as bottom-grid anchors while
+            # the user is scrolled up reading or drag-selecting across history!
+            return cur_sb_len
         pushed_sb = int(res.get("pushed_sb") or 0)
         native_sb = int(res["native_sb"]) if "native_sb" in res else (cur_sb_len if pushed_sb > 0 else 0)
         # If child CLI currently holds >=60 lines of genuine native VT100 scrollback (e.g. `agy` `Ctrl+O` expanded view,

@@ -111,7 +111,7 @@ class ViewState:
     stage_zoom: bool = False  # Ctrl+E toggles full-width embedded terminal zoom inside ags
     pty_snap: Any = None  # Latest PtySnapshot for active embedded terminal
     pty_mode: str = ""  # "pty" | "detached" | "external" | "closed"
-    sel_start: tuple[int, int] | None = None  # (row, col) 0-based inside embedded PTY viewport
+    sel_start: tuple[int, int] | None = None  # (doc_row, col) 0-based in scrollback+screen document space
     sel_end: tuple[int, int] | None = None
     sel_dragging: bool = False
     stage_input: str = ""
@@ -154,6 +154,32 @@ class ViewState:
     top_left_cid: str = ""                     # Latched Top-Left "Last Engaged" chat (never hops on tab clicks!)
     fork_name_selected: bool = False           # Highlights pre-filled fork name so typing replaces immediately
     clock_override: str = ""  # For deterministic headless tests if needed
+
+
+def project_doc_selection_to_viewport(
+    sel_start: tuple[int, int] | None,
+    sel_end: tuple[int, int] | None,
+    snap: Any,
+    pty_w: int,
+) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    """Project document-space `(doc_row, col)` selection endpoints onto the current visible PTY viewport."""
+    if sel_start is None or sel_end is None or sel_start == sel_end or snap is None:
+        return None
+    rle_rows = getattr(snap, "rle_rows", None) or []
+    n_vis = len(rle_rows)
+    if n_vis <= 0:
+        return None
+    sb_len = max(0, int(getattr(snap, "scrollback_len", 0) or 0))
+    off = max(0, int(getattr(snap, "scroll_offset", 0) or 0))
+    end_idx = max(0, (sb_len + n_vis) - off)
+    start_idx = max(0, end_idx - n_vis)
+
+    (d0, c0), (d1, c1) = (sel_start, sel_end) if sel_start <= sel_end else (sel_end, sel_start)
+    if d1 < start_idx or d0 >= end_idx:
+        return None
+    vr0, vc0 = (0, 0) if d0 < start_idx else (d0 - start_idx, c0)
+    vr1, vc1 = (n_vis - 1, max(0, pty_w - 1)) if d1 >= end_idx else (d1 - start_idx, c1)
+    return ((vr0, vc0), (vr1, vc1))
 
 
 def compute_stage_pty_geometry(
@@ -2325,11 +2351,7 @@ def _render_stage_manager_body(
 
     # 3A. LIVE EMBEDDED VT100 TERMINAL RENDERING!
     if has_live_pty:
-        sel_rng = (
-            (vs.sel_start, vs.sel_end)
-            if (vs.sel_start is not None and vs.sel_end is not None and vs.sel_start != vs.sel_end)
-            else None
-        )
+        sel_rng = project_doc_selection_to_viewport(vs.sel_start, vs.sel_end, snap, pty_w)
         canvas.blit_vt_rle(
             x=pty_x,
             y=pty_y,
@@ -2367,7 +2389,22 @@ def _render_stage_manager_body(
 
         # Embed clean key legend + optional scrollback pill directly into bottom border (`top_y + total_h - 1`)
         bot_y = top_y + total_h - 1
-        if snap.scroll_offset > 0:
+        if vs.sel_dragging and snap.scrollback_len > 0:
+            sb_lbl = (
+                f" ↕ Auto-Scroll Select (-{snap.scroll_offset}/{snap.scrollback_len} lines · hold top/bottom edge to scroll, release to copy) "
+                if snap.scroll_offset > 0
+                else f" ↕ Selecting (at live bottom · drag to top edge to scroll up {snap.scrollback_len} lines, release to copy) "
+            )
+            canvas.draw_pill(
+                stage_x + 3,
+                bot_y,
+                sb_lbl,
+                fg=FG_CYAN,
+                bg=BG_PILL_AGY,
+                bold=True,
+                max_w=max(10, stage_w - 6),
+            )
+        elif snap.scroll_offset > 0:
             sb_lbl = f" ↑ History -{snap.scroll_offset}/{snap.scrollback_len} lines (PgUp/PgDn · click or End for live prompt) "
             canvas.draw_pill(
                 stage_x + 3,

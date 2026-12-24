@@ -24,7 +24,7 @@ except ImportError:
     termios = None  # type: ignore[assignment]
     tty = None  # type: ignore[assignment]
 
-from .ansi import Canvas, short_session_key
+from .ansi import Canvas, char_width, short_session_key
 from .win_compat import (
     IS_WINDOWS,
     WinConsoleVTBridge,
@@ -882,24 +882,135 @@ def run_tui(initial_view: str = "grid") -> int:
                 pass
         return False
 
-    def _extract_rle_text(
-        rle_rows: list[list[list]],
+    sel_doc_lines: dict[int, str] = {}
+    sel_drag_mouse: tuple[int, int] | None = None
+    sel_edge_dir: int = 0
+    sel_edge_enter_mono: float = 0.0
+    sel_edge_last_mono: float = 0.0
+    sel_scroll_accum: float = 0.0
+
+    def _clear_selection() -> None:
+        nonlocal sel_drag_mouse, sel_edge_dir, sel_edge_enter_mono, sel_edge_last_mono, sel_scroll_accum
+        vs.sel_start = None
+        vs.sel_end = None
+        vs.sel_dragging = False
+        sel_doc_lines.clear()
+        sel_drag_mouse = None
+        sel_edge_dir = 0
+        sel_edge_enter_mono = 0.0
+        sel_edge_last_mono = 0.0
+        sel_scroll_accum = 0.0
+
+    def _snap_doc_start_idx(snap: Any) -> int:
+        rle_rows = getattr(snap, "rle_rows", None) or ()
+        n_vis = len(rle_rows)
+        sb_len = max(0, int(getattr(snap, "scrollback_len", 0) or 0))
+        off = max(0, int(getattr(snap, "scroll_offset", 0) or 0))
+        end_idx = max(0, (sb_len + n_vis) - off)
+        return max(0, end_idx - n_vis)
+
+    def _ingest_snap_into_sel_cache(snap: Any) -> int:
+        rle_rows = getattr(snap, "rle_rows", None) or []
+        start_idx = _snap_doc_start_idx(snap)
+        for ry, row in enumerate(rle_rows):
+            sel_doc_lines[start_idx + ry] = "".join(str(seg[0]) for seg in row)
+        return start_idx
+
+    def _mouse_to_doc_pos(
+        mx: int, my: int, snap: Any, px0: int, py0: int, pw0: int, ph0: int
+    ) -> tuple[int, int]:
+        rle_rows = getattr(snap, "rle_rows", None) or ()
+        n_vis = max(1, min(ph0, len(rle_rows) if rle_rows else ph0))
+        start_idx = _snap_doc_start_idx(snap)
+        if my < py0:
+            return (start_idx, 0)
+        if my >= py0 + n_vis:
+            return (start_idx + n_vis - 1, max(0, pw0 - 1))
+        ry = my - py0
+        rx = max(0, min(pw0 - 1, mx - px0))
+        return (start_idx + ry, rx)
+
+    def _slice_line_by_cols(ln: str, start_col: int, end_col_incl: int | None) -> str:
+        if start_col <= 0 and end_col_incl is None:
+            return ln
+        out_chars: list[str] = []
+        col = 0
+        for ch in ln:
+            w = max(1, char_width(ch))
+            if end_col_incl is not None and col > end_col_incl:
+                break
+            if col + w > start_col:
+                out_chars.append(ch)
+            col += w
+        return "".join(out_chars)
+
+    def _extract_doc_selection_text(
+        snap: Any,
         sel_a: tuple[int, int] | None = None,
         sel_b: tuple[int, int] | None = None,
-    ) -> str:
+    ) -> tuple[str, int]:
+        rle_rows = getattr(snap, "rle_rows", None) or []
         if not rle_rows:
-            return ""
-        lines_plain = ["".join(str(seg[0]) for seg in row) for row in rle_rows]
+            return ("", 0)
+        _ingest_snap_into_sel_cache(snap)
         if sel_a is not None and sel_b is not None and sel_a != sel_b:
-            (r0, c0), (r1, c1) = (sel_a, sel_b) if sel_a <= sel_b else (sel_b, sel_a)
+            (d0, c0), (d1, c1) = (sel_a, sel_b) if sel_a <= sel_b else (sel_b, sel_a)
+            d0 = max(0, d0)
+            # Zero-gap backfill safeguard if user jumped >1 full screen in a single step (e.g. PgUp/PgDn mid-drag)
+            n_vis = len(rle_rows)
+            sb_len = max(0, int(getattr(snap, "scrollback_len", 0) or 0))
+            total_doc = sb_len + n_vis
+            missing = [dr for dr in range(d0, min(total_doc, d1 + 1)) if dr not in sel_doc_lines]
+            if missing and active_pty_sock and n_vis > 0 and pty_client.ensure_connected(active_pty_sock):
+                saved_off = int(getattr(snap, "scroll_offset", 0) or 0)
+                cur_s = (
+                    visible[vs.selected_idx]
+                    if (visible and 0 <= vs.selected_idx < len(visible))
+                    else None
+                )
+                probe_dr = missing[0]
+                guards = 0
+                while probe_dr <= min(total_doc - 1, d1) and guards < 64:
+                    guards += 1
+                    if probe_dr in sel_doc_lines:
+                        probe_dr += 1
+                        continue
+                    end_want = min(total_doc, probe_dr + n_vis)
+                    off_want = max(0, min(sb_len, total_doc - end_want))
+                    snap_fill = pty_client.poll_frame(
+                        int(getattr(snap, "cols", 80) or 80),
+                        n_vis,
+                        off_want,
+                        expected_cid=cur_s.conversation_id if cur_s else "",
+                        expected_provider=cur_s.provider if cur_s else "",
+                    )
+                    if not snap_fill.ok or not snap_fill.rle_rows:
+                        break
+                    _ingest_snap_into_sel_cache(snap_fill)
+                    probe_dr += max(1, len(snap_fill.rle_rows))
+                pty_client.poll_frame(
+                    int(getattr(snap, "cols", 80) or 80),
+                    n_vis,
+                    saved_off,
+                    expected_cid=cur_s.conversation_id if cur_s else "",
+                    expected_provider=cur_s.provider if cur_s else "",
+                )
+
             picked: list[str] = []
-            for ry in range(max(0, r0), min(len(lines_plain), r1 + 1)):
-                ln = lines_plain[ry]
-                sx = max(0, c0) if ry == r0 else 0
-                ex = (c1 + 1) if ry == r1 else len(ln)
-                picked.append(ln[sx:ex].rstrip())
-            return "\n".join(picked).strip("\n")
-        return "\n".join(ln.rstrip() for ln in lines_plain).strip()
+            for dr in range(d0, d1 + 1):
+                ln = sel_doc_lines.get(dr)
+                if ln is None:
+                    continue
+                sx = max(0, c0) if dr == d0 else 0
+                ex = c1 if dr == d1 else None
+                picked.append(_slice_line_by_cols(ln, sx, ex).rstrip())
+            joined = "\n".join(picked).strip("\n")
+            n_lines = joined.count("\n") + 1 if joined else 0
+            return (joined, n_lines)
+
+        lines_plain = ["".join(str(seg[0]) for seg in row).rstrip() for row in rle_rows]
+        joined_all = "\n".join(lines_plain).strip()
+        return (joined_all, joined_all.count("\n") + 1 if joined_all else 0)
 
     def _copy_to_clipboard(txt: str) -> bool:
         return copy_to_system_clipboard(txt)
@@ -907,13 +1018,13 @@ def run_tui(initial_view: str = "grid") -> int:
     def do_copy_terminal_or_reply(cur: SessionRecord | None) -> None:
         if vs.pty_snap and getattr(vs.pty_snap, "rle_rows", None):
             has_sel = vs.sel_start is not None and vs.sel_end is not None and vs.sel_start != vs.sel_end
-            txt = _extract_rle_text(
-                vs.pty_snap.rle_rows,
+            txt, n_ln = _extract_doc_selection_text(
+                vs.pty_snap,
                 vs.sel_start if has_sel else None,
                 vs.sel_end if has_sel else None,
             )
             if _copy_to_clipboard(txt):
-                src = "selection" if has_sel else "visible terminal screen"
+                src = f"selection · {n_ln} lines" if (has_sel and n_ln > 1) else ("selection" if has_sel else "visible terminal screen")
                 set_toast(f"✓ Copied {len(txt)} chars ({src}) to clipboard", "ok", 2.8)
                 return
         if cur is not None:
@@ -1725,9 +1836,7 @@ def run_tui(initial_view: str = "grid") -> int:
         vs.selected_idx = idx
         vs.view_mode = "stage"
         vs.stage_scroll = 0
-        vs.sel_start = None
-        vs.sel_end = None
-        vs.sel_dragging = False
+        _clear_selection()
         vs.follow_selection = True
         pty_unsubmitted_chars = 0
         last_pty_esc_ts = 0.0
@@ -1775,9 +1884,7 @@ def run_tui(initial_view: str = "grid") -> int:
         active_pty_sock = ""
         vs.pty_snap = None
         vs.pty_mode = ""
-        vs.sel_start = None
-        vs.sel_end = None
-        vs.sel_dragging = False
+        _clear_selection()
         vs.stage_fixed_cids = None
         pty_unsubmitted_chars = 0
         last_pty_esc_ts = 0.0
@@ -2835,6 +2942,7 @@ def run_tui(initial_view: str = "grid") -> int:
                 if resized:
                     resized = False
                     last_stage_switch_or_resize_mono = now_mono
+                    _clear_selection()
                     prev_grid = None
                     full_redraw = True
                     dirty = True
@@ -3044,12 +3152,84 @@ def run_tui(initial_view: str = "grid") -> int:
                         cur_auto.mux_backend = "pty"
                         dirty = True
 
+                # Continuous edge auto-scroll while drag-selecting text inside Embedded Terminal (both down & up!)
+                if (
+                    vs.view_mode == "stage"
+                    and vs.sel_dragging
+                    and sel_drag_mouse is not None
+                    and vs.pty_snap is not None
+                    and getattr(vs.pty_snap, "ok", False)
+                    and getattr(vs.pty_snap, "rle_rows", None)
+                ):
+                    was_det_as = bool(getattr(vs.pty_snap, "detached", False))
+                    _, _, px_as, py_as, pw_as, ph_as = compute_stage_pty_geometry(
+                        cur_term_sz.columns, cur_term_sz.lines, zoom_full=vs.stage_zoom, has_banner=was_det_as
+                    )
+                    mx_as, my_as = sel_drag_mouse
+                    max_sb_as = max(0, int(getattr(vs.pty_snap, "scrollback_len", 0) or 0))
+                    n_vis_as = max(1, min(ph_as, len(vs.pty_snap.rle_rows)))
+                    start_doc_as = _snap_doc_start_idx(vs.pty_snap)
+                    bot_doc_as = start_doc_as + n_vis_as - 1
+                    start_r_as = vs.sel_start[0] if vs.sel_start is not None else start_doc_as
+
+                    want_dir = 0  # -1 = scroll DOWN toward off=0; +1 = scroll UP toward max_sb
+                    outer_edge = False
+                    overshoot_rows = 1
+                    if my_as >= py_as + n_vis_as and vs.stage_scroll > 0:
+                        want_dir = -1
+                        outer_edge = True
+                        overshoot_rows = 1 + max(0, my_as - (py_as + n_vis_as))
+                    elif my_as == py_as + n_vis_as - 1 and vs.stage_scroll > 0 and start_r_as < bot_doc_as:
+                        want_dir = -1
+                        outer_edge = False
+                    elif my_as < py_as and vs.stage_scroll < max_sb_as:
+                        want_dir = 1
+                        outer_edge = True
+                        overshoot_rows = min(5, py_as - my_as)
+                    elif my_as == py_as and vs.stage_scroll < max_sb_as and start_r_as > start_doc_as:
+                        want_dir = 1
+                        outer_edge = False
+
+                    if want_dir == 0:
+                        sel_edge_dir = 0
+                        sel_edge_enter_mono = 0.0
+                        sel_edge_last_mono = 0.0
+                        sel_scroll_accum = 0.0
+                    else:
+                        if want_dir != sel_edge_dir:
+                            sel_edge_dir = want_dir
+                            sel_edge_enter_mono = now_mono
+                            sel_edge_last_mono = now_mono
+                            sel_scroll_accum = 0.65 * float(want_dir) if outer_edge else 0.0
+                        dt_as = min(0.09, max(0.0, now_mono - sel_edge_last_mono))
+                        sel_edge_last_mono = now_mono
+                        hold_s = max(0.0, now_mono - sel_edge_enter_mono)
+                        ramp = min(1.0, hold_s / 1.5)
+                        if outer_edge:
+                            rate_lps = (24.0 + 6.0 * float(overshoot_rows - 1)) + (28.0 * ramp)
+                            sel_scroll_accum += float(want_dir) * rate_lps * dt_as
+                        elif hold_s >= 0.12:
+                            rate_lps = 15.0 + (18.0 * min(1.0, (hold_s - 0.12) / 1.5))
+                            sel_scroll_accum += float(want_dir) * rate_lps * dt_as
+                        step_as = int(sel_scroll_accum)
+                        if step_as != 0:
+                            sel_scroll_accum -= float(step_as)
+                            max_step = max(1, n_vis_as - 2)
+                            if step_as > max_step:
+                                step_as = max_step
+                            elif step_as < -max_step:
+                                step_as = -max_step
+                            new_sc_as = max(0, min(max_sb_as, vs.stage_scroll + step_as))
+                            if new_sc_as != vs.stage_scroll:
+                                vs.stage_scroll = new_sc_as
+                                dirty = True
+
                 # Poll active Embedded VT100 Terminal at 30-60fps (0.025ms unchanged check!)
                 if vs.view_mode == "stage" and active_pty_sock:
                     if pty_client.ensure_connected(active_pty_sock):
                         sz_p = shutil.get_terminal_size((120, 36))
                         was_det = bool(vs.pty_snap and getattr(vs.pty_snap, "detached", False))
-                        _, _, _, _, p_w, p_h = compute_stage_pty_geometry(
+                        _, _, px_p, py_p, p_w, p_h = compute_stage_pty_geometry(
                             sz_p.columns, sz_p.lines, zoom_full=vs.stage_zoom, has_banner=was_det
                         )
                         prev_seq = pty_client.last_snap.seq
@@ -3071,6 +3251,15 @@ def run_tui(initial_view: str = "grid") -> int:
                             vs.pty_snap = snap_now
                             vs.stage_scroll = snap_now.scroll_offset
                             vs.pty_mode = "detached" if snap_now.detached else "pty"
+                            if vs.sel_dragging or (vs.sel_start is not None and vs.sel_end is not None):
+                                _ingest_snap_into_sel_cache(snap_now)
+                            if vs.sel_dragging and sel_drag_mouse is not None and snap_now.rle_rows:
+                                synced_end = _mouse_to_doc_pos(
+                                    sel_drag_mouse[0], sel_drag_mouse[1], snap_now, px_p, py_p, p_w, p_h
+                                )
+                                if synced_end != vs.sel_end:
+                                    vs.sel_end = synced_end
+                                    dirty = True
                             if (
                                 snap_now.seq != prev_seq
                                 or snap_now.scroll_offset != prev_off
@@ -3144,9 +3333,13 @@ def run_tui(initial_view: str = "grid") -> int:
                     full_redraw = False
 
                 sel_timeout = (
-                    0.032
-                    if (vs.view_mode == "stage" and active_pty_sock)
-                    else 0.20
+                    0.026
+                    if (vs.view_mode == "stage" and vs.sel_dragging)
+                    else (
+                        0.032
+                        if (vs.view_mode == "stage" and active_pty_sock)
+                        else 0.20
+                    )
                 )
                 rdy, _, _ = select.select([guard.fd], [], [], sel_timeout)
                 if not rdy:
@@ -3906,7 +4099,7 @@ def run_tui(initial_view: str = "grid") -> int:
                             continue
 
                         if ev.btn & 32:
-                            # Left-button drag inside Embedded Terminal selects text for native Copy!
+                            # Left-button drag inside Embedded Terminal selects text (with edge auto-scroll!) for native Copy!
                             if (
                                 vs.view_mode == "stage"
                                 and vs.sel_dragging
@@ -3914,14 +4107,14 @@ def run_tui(initial_view: str = "grid") -> int:
                                 and vs.pty_snap is not None
                                 and getattr(vs.pty_snap, "rle_rows", None)
                             ):
+                                sel_drag_mouse = (ev.x, ev.y)
+                                _ingest_snap_into_sel_cache(vs.pty_snap)
                                 sz_m = shutil.get_terminal_size((120, 36))
                                 was_det_m = bool(getattr(vs.pty_snap, "detached", False))
                                 _, _, px0, py0, pw0, ph0 = compute_stage_pty_geometry(
                                     sz_m.columns, sz_m.lines, zoom_full=vs.stage_zoom, has_banner=was_det_m
                                 )
-                                rc_y = max(0, min(ph0 - 1, ev.y - py0))
-                                rc_x = max(0, min(pw0 - 1, ev.x - px0))
-                                new_end = (rc_y, rc_x)
+                                new_end = _mouse_to_doc_pos(ev.x, ev.y, vs.pty_snap, px0, py0, pw0, ph0)
                                 if new_end != vs.sel_end:
                                     vs.sel_end = new_end
                                     dirty = True
@@ -3952,6 +4145,11 @@ def run_tui(initial_view: str = "grid") -> int:
                         # Mouse button release: finalize drag-selection inside Embedded Terminal & auto-copy to clipboard!
                         if (not ev.pressed) and vs.sel_dragging:
                             vs.sel_dragging = False
+                            sel_drag_mouse = None
+                            sel_edge_dir = 0
+                            sel_edge_enter_mono = 0.0
+                            sel_edge_last_mono = 0.0
+                            sel_scroll_accum = 0.0
                             if (
                                 vs.sel_start is not None
                                 and vs.sel_end is not None
@@ -3959,17 +4157,20 @@ def run_tui(initial_view: str = "grid") -> int:
                                 and vs.pty_snap is not None
                                 and getattr(vs.pty_snap, "rle_rows", None)
                             ):
-                                copied_txt = _extract_rle_text(vs.pty_snap.rle_rows, vs.sel_start, vs.sel_end)
+                                copied_txt, n_copied_lines = _extract_doc_selection_text(
+                                    vs.pty_snap, vs.sel_start, vs.sel_end
+                                )
                                 if _copy_to_clipboard(copied_txt):
+                                    ln_tag = f" · {n_copied_lines} lines" if n_copied_lines > 1 else ""
                                     set_toast(
-                                        f"✓ Copied {len(copied_txt)} chars to clipboard (Cmd+V or ^V to paste)",
+                                        f"✓ Copied {len(copied_txt)} chars{ln_tag} to clipboard (Cmd+V or ^V to paste)",
                                         "ok",
                                         2.8,
                                     )
+                                dirty = True
                             else:
                                 if vs.sel_start is not None or vs.sel_end is not None:
-                                    vs.sel_start = None
-                                    vs.sel_end = None
+                                    _clear_selection()
                                     dirty = True
                             continue
 
@@ -3988,9 +4189,14 @@ def run_tui(initial_view: str = "grid") -> int:
                                 if px0 <= ev.x < px0 + pw0 and py0 <= ev.y < py0 + ph0:
                                     hb_in = last_canvas.hit_test(ev.x, ev.y)
                                     if hb_in is None or hb_in.action == "center_stage_zone":
-                                        vs.sel_start = (ev.y - py0, ev.x - px0)
+                                        _clear_selection()
+                                        _ingest_snap_into_sel_cache(vs.pty_snap)
+                                        vs.sel_start = _mouse_to_doc_pos(
+                                            ev.x, ev.y, vs.pty_snap, px0, py0, pw0, ph0
+                                        )
                                         vs.sel_end = None
                                         vs.sel_dragging = True
+                                        sel_drag_mouse = (ev.x, ev.y)
                                         dirty = True
                                         continue
                             hb = last_canvas.hit_test(ev.x, ev.y)
@@ -4035,8 +4241,7 @@ def run_tui(initial_view: str = "grid") -> int:
                         # 3A. LIVE EMBEDDED VT100 TERMINAL: raw keystrokes & pastes stream straight to `agy`/`claude`!
                         if live_emb_pty:
                             if ev.kind == "paste":
-                                vs.sel_start = None
-                                vs.sel_end = None
+                                _clear_selection()
                                 if cur_target is not None:
                                     dropped, rem_txt = extract_dropped_paths(ev.raw or ev.key, cur_target.workspace)
                                     if dropped and not rem_txt:
@@ -4128,8 +4333,7 @@ def run_tui(initial_view: str = "grid") -> int:
                                     dirty = True
                                 elif k == "ESC":
                                     if vs.sel_start is not None and vs.sel_end is not None:
-                                        vs.sel_start = None
-                                        vs.sel_end = None
+                                        _clear_selection()
                                         dirty = True
                                         continue
                                     # Esc belongs 100% exclusively to the live terminal (cancelling turns, closing /usage,
@@ -4140,6 +4344,7 @@ def run_tui(initial_view: str = "grid") -> int:
                                     last_pty_esc_ts = 0.0
                                     dirty = True
                                 elif k == "CTRL_E":
+                                    _clear_selection()
                                     vs.stage_zoom = not vs.stage_zoom
                                     last_stage_switch_or_resize_mono = time.monotonic()
                                     full_redraw = True
@@ -4194,8 +4399,7 @@ def run_tui(initial_view: str = "grid") -> int:
                                         vs.stage_scroll = 0
                                     dirty = True
                                 else:
-                                    vs.sel_start = None
-                                    vs.sel_end = None
+                                    _clear_selection()
                                     raw_k = _encode_event_for_pty(
                                         ev,
                                         app_cursor=bool(vs.pty_snap.app_cursor),
